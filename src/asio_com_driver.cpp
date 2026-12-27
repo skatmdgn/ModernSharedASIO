@@ -13,6 +13,7 @@
 #include <timeapi.h>
 #include "modern_asio/producer_fill_policy.hpp"
 #include "modern_asio/session_policy.hpp"
+#include "modern_asio/peak_scan.hpp"
 #include "modern_asio/callback_pacing.hpp"
 #include "modern_asio/asio_callback_timeline.hpp"
 #include "modern_asio/asio_block_stamp.hpp"
@@ -72,8 +73,9 @@ void write64(ASIOTimeStamp& s, std::uint64_t x) noexcept {
     s.lo=static_cast<unsigned long>(x); s.hi=static_cast<unsigned long>(x>>32);
 }
 std::uint64_t qpc_ns() noexcept {
-    LARGE_INTEGER now{},rate{};
-    if(!QueryPerformanceCounter(&now)||!QueryPerformanceFrequency(&rate)||rate.QuadPart<=0)return 0;
+    static const auto rate=[](){LARGE_INTEGER f{};QueryPerformanceFrequency(&f);return f;}();
+    LARGE_INTEGER now{};
+    if(!QueryPerformanceCounter(&now)||rate.QuadPart<=0)return 0;
     auto n=static_cast<std::uint64_t>(now.QuadPart),d=static_cast<std::uint64_t>(rate.QuadPart);
     return (n/d)*1000000000ULL+((n%d)*1000000000ULL)/d;
 }
@@ -198,13 +200,18 @@ public:
         if(SUCCEEDED(hr))hr=client->GetMixFormat(&fmt);
         if(SUCCEEDED(hr) && fmt && fmt->nChannels>=2 && fmt->nSamplesPerSec>0){
             rate_=fmt->nSamplesPerSec;initialized_=true;
+            profile_device_=initial_output_id;
+            REFERENCE_TIME duration=0;
+            if(SUCCEEDED(client->GetDevicePeriod(&duration,nullptr)) && duration>0 && duration<=1000000)
+                default_period_=static_cast<unsigned>((duration*rate_+9999999)/10000000);
+            load_profile();
         }
         CoTaskMemFree(fmt);
         if(!initialized_)put_text(error_,"Windows shared stereo device unavailable",sizeof(error_));
         return initialized_?ASIOTrue:ASIOFalse;
     }
     void getDriverName(char* s) override {put_text(s,"Modern Shared Audio",32);}
-    long getDriverVersion() override {return 0x0401;}
+    long getDriverVersion() override {return 0x0500;}
     void getErrorMessage(char* s) override {put_text(s,error_,124);}
     ASIOError start() override {
         if(!initialized_||!prepared_||playing_)return ASE_InvalidMode;
@@ -231,8 +238,7 @@ public:
         producer_wakes_.store(0);
         latency_queries_.store(0);
         last_reported_latency_.store(0);
-        requested_period_ms_=configured_period_ms();
-        queue_target_frames_=modern_asio::session_target(frames_,rate_,configured_queue_target_blocks());
+        load_profile();
         callback_timeline_.reset();
         callback_stamp_.publish({0,asio_system_clock_ns()});
         buffer_index_=0;
@@ -249,6 +255,7 @@ public:
         if(!producer_stop_event_||!producer_wake_event_){
             stop_producer();return ASE_NoMemory;
         }
+        (void)qpc_ns(); // initialize cached frequency on this control thread
         try {producer_thread_=std::thread([this]{producer_loop();});}
         catch(...){stop_producer();return ASE_NoMemory;}
         // Protect buffer state before the audio engine can start rendering.
@@ -311,7 +318,11 @@ public:
         render_.stop();
         stop_producer();
         playing_.store(false,std::memory_order_release);
-        if(was_playing) write_stopped_diagnostics();
+        if(was_playing) {
+            finish_profile();
+            write_stopped_diagnostics();
+            load_profile();
+        }
         return ASE_OK;
     }
     ASIOError getChannels(long* in,long* out) override {
@@ -321,8 +332,9 @@ public:
     ASIOError getLatencies(long* in,long* out) override {
         if(!in||!out)return ASE_InvalidParameter;
         *in=0;
-        // Provisional bound only, not measured end-to-end latency.
-        *out=static_cast<long>(modern_asio::session_target(frames_,rate_,2))+static_cast<long>(render_.device_info().buffer_frames);
+        // A single stable, lock-free report. No WASAPI device capacity added
+        // to a measurement that already includes the endpoint queue.
+        *out=reported_frames_.load(std::memory_order_acquire);
         latency_queries_.fetch_add(1,std::memory_order_relaxed);
         last_reported_latency_.store(*out,std::memory_order_relaxed);
         return ASE_OK;
@@ -383,6 +395,7 @@ public:
         // Commit the host-provided size only after both halves are allocated.
         frames_=frames;
         render_.set_block_stopped(static_cast<unsigned>(frames));
+        load_profile();
         callback_copy_=*cb;
         callbacks_=&callback_copy_;
         // Diagnostic switch for real Cubase TimeInfo-vs-legacy A/B tests.
@@ -400,7 +413,7 @@ public:
     }
     ASIOError controlPanel() override {
         long choice=requested_;
-        if(!modern_asio::show_output_device_panel(nullptr,render_,frames_,choice,host_signal_tick_,queued_signal_tick_))
+        if(!modern_asio::show_output_device_panel(nullptr,render_,frames_,choice,reported_frames_,host_signal_tick_,queued_signal_tick_))
             return ASE_HWMalfunction;
         if(!choice || (choice==requested_ && choice==frames_))return ASE_OK;
         if(!save_frames(static_cast<DWORD>(choice)))return ASE_HWMalfunction;
@@ -420,9 +433,56 @@ public:
         return ASE_NotPresent;
     }
 private:
+    struct SavedTiming {
+        DWORD reserve{},delay{};
+    };
+    // Only touched while both audio threads are stopped. Separate settings
+    // by output endpoint, ASIO rate/block, queue override and requested period.
+    std::wstring profile_device_,profile_value_;
+    unsigned default_period_{0},reserve_{0},next_reserve_{0},blocks_{2};
+    std::atomic<long> reported_frames_{1024};
+    bool learned_{false};
+    void load_profile() {
+        requested_period_ms_=configured_period_ms();
+        blocks_=configured_queue_target_blocks();
+        profile_value_=L"Timing1."+profile_device_+L"."+std::to_wstring(rate_)+L"."+
+            std::to_wstring(frames_)+L"."+std::to_wstring(blocks_)+L"."+
+            std::to_wstring(requested_period_ms_)+L"."+std::to_wstring(default_period_);
+        SavedTiming saved{};
+        DWORD bytes=sizeof(saved);
+        if(profile_device_.empty() || RegGetValueW(HKEY_CURRENT_USER,kPrefs,profile_value_.c_str(),
+           RRF_RT_REG_BINARY,nullptr,&saved,&bytes)!=ERROR_SUCCESS || bytes!=sizeof(saved) ||
+           saved.reserve>(frames_<=256?2u:1u))saved={};
+        reserve_=next_reserve_=saved.reserve;
+        queue_target_frames_=modern_asio::session_target(frames_,rate_,blocks_)+reserve_*frames_;
+        learned_=saved.delay>=static_cast<unsigned>(frames_) && saved.delay<=rate_/2;
+        reported_frames_.store(static_cast<long>(learned_?saved.delay:queue_target_frames_+
+            (default_period_?default_period_:(rate_+99)/100)),std::memory_order_release);
+    }
+    void finish_profile() {
+        if(profile_device_.empty() || handoffs_ || switch_failures_ ||
+           render_.opened_output_id()!=profile_device_)return;
+        const auto stats=render_.stats();
+        if(stats.errors || stats.producer_failures || callback_errors_.load() ||
+           stats.submitted_frames<5ULL*rate_)return;
+        const auto reading=render_.delay_reading();
+        const auto misses=stats.underrun_events-(stats.first_underrun_render_event==1 && stats.underrun_events?1:0);
+        next_reserve_=modern_asio::next_reserve(reserve_,stats.submitted_frames,
+                    rate_,frames_,misses,over_budget_callbacks_.load());
+        const bool changed=next_reserve_!=reserve_;
+        if(!changed && (misses || !reading.reliable(rate_) ||
+                        reading.median<static_cast<unsigned>(frames_)))return;
+        SavedTiming saved{next_reserve_,changed?0u:reading.median};
+        HKEY key=nullptr;
+        if(RegCreateKeyExW(HKEY_CURRENT_USER,kPrefs,0,nullptr,0,KEY_SET_VALUE,
+                           nullptr,&key,nullptr)!=ERROR_SUCCESS)return;
+        RegSetValueExW(key,profile_value_.c_str(),0,REG_BINARY,
+            reinterpret_cast<const BYTE*>(&saved),sizeof(saved));
+        RegCloseKey(key);
+    }
     bool request_block(long size) {
         requested_=size;
-        if(!prepared_) {frames_=size;return true;}
+        if(!prepared_) {frames_=size;load_profile();return true;}
         // Never resize live buffers. The host owns stop/dispose/create/start.
         const auto message=callback_copy_.asioMessage;
         if(!message)return false;
@@ -538,7 +598,7 @@ private:
                         const auto now=qpc_ns();
                         const auto delay=pace.delay(now);
                         if(!delay){
-                            pace.started(now,fifo_.available_frames()<static_cast<std::size_t>(frames_));
+                            pace.started(now,fifo_.available_frames()<(1+reserve_)*static_cast<std::size_t>(frames_));
                             break;
                         }
                         LARGE_INTEGER due{};
@@ -575,6 +635,7 @@ private:
         if(previous_tick_ && rate_ && tick-previous_tick_<500000000ULL*frames_/rate_)
             ++short_intervals_;
         previous_tick_=tick;
+        render_.mark_callback(block_frame/frames_,tick);
         const auto block_stamp_ns=asio_anchor_+(tick-clock_anchor_);
         callback_stamp_.publish({block_frame,block_stamp_ns});
         // Before every ASIO callback scrub the reused output half so an
@@ -612,30 +673,11 @@ private:
 
         // Compare actual ASIO output data with what the host claims to play.
         // O(block size) bounded float reads per callback; atomic counters updated once.
-        bool left_has_audio=false,right_has_audio=false,invalid_samples=false;
-        float left_peak=0.0f,right_peak=0.0f;
-        const float* left=active_[0]?planar_[0][index].data():nullptr;
-        const float* right=active_[1]?planar_[1][index].data():nullptr;
-        for(long f=0;f<frames_;++f){
-            if(left){
-                const float v=left[f];
-                if(!std::isfinite(v))invalid_samples=true;
-                else {
-                    const float a=std::fabs(v);
-                    if(a>left_peak)left_peak=a;
-                    if(a>0.000001f)left_has_audio=true;
-                }
-            }
-            if(right){
-                const float v=right[f];
-                if(!std::isfinite(v))invalid_samples=true;
-                else {
-                    const float a=std::fabs(v);
-                    if(a>right_peak)right_peak=a;
-                    if(a>0.000001f)right_has_audio=true;
-                }
-            }
-        }
+        const auto l=modern_asio::scan_peak(active_[0]?planar_[0][index].data():nullptr,frames_);
+        const auto r=modern_asio::scan_peak(active_[1]?planar_[1][index].data():nullptr,frames_);
+        const float left_peak=l.peak,right_peak=r.peak;
+        const bool invalid_samples=l.invalid || r.invalid;
+        const bool left_has_audio=left_peak>1e-6f,right_has_audio=right_peak>1e-6f;
         if(!left_has_audio && !right_has_audio)
             silent_host_blocks_.fetch_add(1,std::memory_order_relaxed);
         else {
@@ -691,7 +733,8 @@ private:
         const auto info=render_.device_info();
         const auto stats=render_.stats();
         const auto timing=callback_timings_.snapshot_stopped();
-        char line[3072]{};
+        const auto reading=render_.delay_reading();
+        char line[3584]{};
         const int bytes=std::snprintf(
             line,sizeof(line),
             "ASIO_STOP rate=%u block_frames=%ld requested_period_ms=%u "
@@ -718,7 +761,9 @@ private:
             "wasapi_stream_latency_100ns=%llu mix_rate=%u shared_src=%u "
             "switch_failures=%u last_switch_hr=0x%08lx "
             "handoffs=%u session_underrun_frames=%llu session_stream_errors=%llu "
-            "paced=%u short_intervals=%llu host_signal_ms=%llu fifo_signal_ms=%llu render_signal_ms=%llu\n",
+            "paced=%u short_intervals=%llu host_signal_ms=%llu fifo_signal_ms=%llu render_signal_ms=%llu "
+            "clock_delay_frames=%u clock_spread_frames=%u clock_samples=%u "
+            "reported_frames=%ld learned=%u reserve=%u next_reserve=%u\n",
             rate_,frames_,requested_period_ms_,info.period_frames,info.buffer_frames,
             static_cast<unsigned long long>(callback_count_.load()),
             static_cast<unsigned long long>(max_callback_us_.load()),
@@ -779,7 +824,9 @@ private:
             static_cast<unsigned>(paced_),static_cast<unsigned long long>(short_intervals_),
             static_cast<unsigned long long>(host_signal_tick_.load()),
             static_cast<unsigned long long>(queued_signal_tick_.load()),
-            static_cast<unsigned long long>(render_.signal_tick()));
+            static_cast<unsigned long long>(render_.signal_tick()),
+            reading.median,reading.spread,reading.samples,reported_frames_.load(),
+            static_cast<unsigned>(learned_),reserve_,next_reserve_);
         if(bytes>0 && static_cast<std::size_t>(bytes)<sizeof(line)) {
             DWORD written=0;
             WriteFile(file,line,static_cast<DWORD>(bytes),&written,nullptr);

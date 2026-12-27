@@ -152,6 +152,7 @@ HRESULT WasapiSharedRenderer::start(std::uint32_t target_period_ms,
     render_queue_tracker_.reset_stopped();
     last_stream_hresult_.store(S_OK);
     coherent_clock_.reset_stopped();
+    timing_.reset_stream();
     try {
         thread_ = std::thread([this, target_period_ms, expected_sample_rate, default_only] {
             thread_main(target_period_ms, expected_sample_rate, default_only);
@@ -335,7 +336,10 @@ void WasapiSharedRenderer::thread_main(std::uint32_t target_ms,
             BYTE* silent = nullptr;
             result = render->GetBuffer(frames, &silent);
             if (FAILED(result)) return result;
-            return render->ReleaseBuffer(frames, AUDCLNT_BUFFERFLAGS_SILENT);
+            result=render->ReleaseBuffer(frames,AUDCLNT_BUFFERFLAGS_SILENT);
+            // Endpoint positions include priming silence. FIFO positions do not.
+            if(SUCCEEDED(result))submitted_frames_.fetch_add(frames,std::memory_order_relaxed);
+            return result;
         }
         if(asynchronous_source_) {
             // A sampled queue snapshot, not a measurement of physical latency.
@@ -343,13 +347,18 @@ void WasapiSharedRenderer::thread_main(std::uint32_t target_ms,
                 render_events_.load(std::memory_order_relaxed));
         }
         // Device position units are clock-frequency ticks; QPC is 100ns.
-        if (audio_clock && (++clock_sample_counter % 8u) == 0u) {
+        unsigned observed_delay=0;
+        if (audio_clock && (++clock_sample_counter % 7u) == 0u) {
             UINT64 ticks = 0, qpc100ns = 0;
             if (audio_clock->GetPosition(&ticks, &qpc100ns)==S_OK && qpc100ns!=0) {
                 clock_device_position_.store(ticks, std::memory_order_relaxed);
                 clock_qpc_100ns_.store(qpc100ns, std::memory_order_relaxed);
                 coherent_clock_.publish({ticks,hardware_frequency,qpc100ns});
                 clock_reads_.fetch_add(1, std::memory_order_relaxed);
+                if(asynchronous_source_ && clock_sample_counter>32 && queue_.available_frames()>=frames)
+                    observed_delay=timing_.measure(queue_.consumer_cursor(),source_block_frames_,
+                        {ticks,hardware_frequency,qpc100ns},
+                        submitted_frames_.load(std::memory_order_relaxed),info.sample_rate);
             }
         }
         // In both async paths acquire the device buffer before consuming
@@ -413,6 +422,7 @@ void WasapiSharedRenderer::thread_main(std::uint32_t target_ms,
         }
         const auto release_hr=render->ReleaseBuffer(frames,0);
         if(SUCCEEDED(release_hr)) {
+            if(!missing_this_event)timing_.record(observed_delay);
             if(signal)signal_tick_.store(GetTickCount64(),std::memory_order_relaxed);
             submitted_frames_.fetch_add(frames,std::memory_order_relaxed);
             if(native_direct)

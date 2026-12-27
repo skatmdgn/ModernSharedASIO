@@ -32,6 +32,7 @@ struct Panel {
     std::wstring pending;
     std::vector<Choice> choices;
     long active, requested;
+    const std::atomic<long>& reported;
     const std::atomic<std::uint64_t>& host;
     const std::atomic<std::uint64_t>& fifo;
     bool refreshing{false};
@@ -69,6 +70,16 @@ bool refresh_panel(HWND dialog, Panel& panel) {
     swprintf_s(line,L"Host: %ls     FIFO: %ls     Render: %ls",
         status(panel.host.load()),status(panel.fifo.load()),status(panel.renderer.signal_tick()));
     SetDlgItemTextW(dialog,104,line);
+    const auto rate=panel.renderer.device_info().sample_rate;
+    const auto delay=panel.renderer.delay_reading();
+    const auto stats=panel.renderer.stats();
+    if(rate && delay.reliable(rate))
+        swprintf_s(line,L"Clock %.2f ms   ASIO %.2f ms   Underruns %llu",
+            1000.0*delay.median/rate,1000.0*panel.reported.load()/rate,
+            static_cast<unsigned long long>(stats.underrun_events));
+    else swprintf_s(line,L"Clock pending   ASIO %ld frames   Underruns %llu",
+            panel.reported.load(),static_cast<unsigned long long>(stats.underrun_events));
+    SetDlgItemTextW(dialog,105,line);
     ComPtr<IMMDeviceCollection> devices;
     if (FAILED(panel.enumerator->EnumAudioEndpoints(eRender,DEVICE_STATE_ACTIVE,
                                                     devices.GetAddressOf()))) return false;
@@ -135,7 +146,7 @@ INT_PTR CALLBACK panel_proc(HWND dialog, UINT message, WPARAM wparam, LPARAM lpa
         HINSTANCE instance = reinterpret_cast<HINSTANCE>(GetWindowLongPtrW(dialog, GWLP_HINSTANCE));
         HWND list = CreateWindowExW(WS_EX_CLIENTEDGE, L"LISTBOX", L"",
             WS_CHILD | WS_VISIBLE | WS_VSCROLL | WS_TABSTOP | LBS_NOTIFY | LBS_NOINTEGRALHEIGHT,
-            12, 12, width - 24, height - 124, dialog,
+            12, 12, width - 24, height - 151, dialog,
             reinterpret_cast<HMENU>(static_cast<INT_PTR>(kList)), instance, nullptr);
         HWND apply = CreateWindowExW(0, L"BUTTON", L"Apply",
             WS_CHILD | WS_VISIBLE | BS_DEFPUSHBUTTON, width - 184, height - 36,
@@ -145,6 +156,8 @@ INT_PTR CALLBACK panel_proc(HWND dialog, UINT message, WPARAM wparam, LPARAM lpa
             WS_CHILD | WS_VISIBLE, width - 94, height - 36,
             80, 25, dialog, reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDCANCEL)),
             instance, nullptr);
+        HWND latency=CreateWindowExW(0,L"STATIC",L"",WS_CHILD|WS_VISIBLE,
+            12,height-132,width-24,23,dialog,reinterpret_cast<HMENU>(static_cast<INT_PTR>(105)),instance,nullptr);
         HWND meter=CreateWindowExW(0,L"STATIC",L"",WS_CHILD|WS_VISIBLE,
             12,height-105,width-24,23,dialog,reinterpret_cast<HMENU>(static_cast<INT_PTR>(104)),instance,nullptr);
         const auto title=L"ASIO frames (active: "+std::to_wstring(panel->active)+L")";
@@ -153,9 +166,9 @@ INT_PTR CALLBACK panel_proc(HWND dialog, UINT message, WPARAM wparam, LPARAM lpa
         HWND combo=CreateWindowExW(0,L"COMBOBOX",L"",
             WS_CHILD|WS_VISIBLE|WS_TABSTOP|CBS_DROPDOWNLIST,width-120,height-78,108,165,
             dialog,reinterpret_cast<HMENU>(static_cast<INT_PTR>(kSize)),instance,nullptr);
-        if (!meter || !combo || !label || !list || !apply || !cancel) { EndDialog(dialog,-1); return TRUE; }
+        if (!latency || !meter || !combo || !label || !list || !apply || !cancel) { EndDialog(dialog,-1); return TRUE; }
         HFONT font = reinterpret_cast<HFONT>(GetStockObject(DEFAULT_GUI_FONT));
-        for (HWND child : {list, apply, cancel, label, combo, meter})
+        for (HWND child : {list, apply, cancel, label, combo, meter, latency})
             SendMessageW(child, WM_SETFONT, reinterpret_cast<WPARAM>(font), TRUE);
         for(long n : {128L,256L,512L,1024L}) {
             auto text=std::to_wstring(n);
@@ -273,7 +286,7 @@ bool route_still_active(IMMDeviceEnumerator* enumerator, const std::wstring& ope
     return SUCCEEDED(device->GetState(&state)) && state==DEVICE_STATE_ACTIVE;
 }
 
-bool show_output_device_panel(HWND parent, const WasapiSharedRenderer& renderer, long active, long& choice,
+bool show_output_device_panel(HWND parent, const WasapiSharedRenderer& renderer, long active, long& choice, const std::atomic<long>& reported,
                               const std::atomic<std::uint64_t>& host_tick,
                               const std::atomic<std::uint64_t>& fifo_tick) {
     // The Cubase UI thread can already be in either COM apartment.
@@ -284,11 +297,11 @@ bool show_output_device_panel(HWND parent, const WasapiSharedRenderer& renderer,
     if (FAILED(CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr,
                                 CLSCTX_INPROC_SERVER, IID_PPV_ARGS(enumerator.GetAddressOf()))))
         return false;
-    Panel panel{enumerator.Get(),renderer,configured_output_device_id(),{},active,choice,host_tick,fifo_tick};
+    Panel panel{enumerator.Get(),renderer,configured_output_device_id(),{},active,choice,reported,host_tick,fifo_tick};
     choice=0;
     // No .rc resource or activation context is needed for this dialog.
     struct alignas(DWORD) Template {
-        DLGTEMPLATE dialog{WS_CAPTION | WS_POPUP | WS_SYSMENU | DS_MODALFRAME, 0, 0, 0, 0, 290, 195};
+        DLGTEMPLATE dialog{WS_CAPTION | WS_POPUP | WS_SYSMENU | DS_MODALFRAME, 0, 0, 0, 0, 320, 222};
         WORD menu{0};
         WORD window_class{0};
         WORD title{0};

@@ -82,6 +82,9 @@ public:
         write_.store(0, std::memory_order_relaxed);
         std::fill(samples_.begin(), samples_.end(), 0.0f);
     }
+    std::uint64_t consumer_cursor() const noexcept {
+        return read_.load(std::memory_order_relaxed);
+    }
     std::size_t available_frames() const noexcept {
         const auto read = read_.load(std::memory_order_acquire);
         const auto write = write_.load(std::memory_order_acquire);

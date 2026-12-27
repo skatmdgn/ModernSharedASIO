@@ -16,6 +16,7 @@
 #include "modern_asio/spsc_stereo_ring.hpp"
 #include "modern_asio/engine_demand.hpp"
 #include "modern_asio/clock_observation.hpp"
+#include "modern_asio/output_timing.hpp"
 #include "modern_asio/realtime_load_telemetry.hpp"
 #include "modern_asio/underrun_event_tracker.hpp"
 
@@ -76,6 +77,10 @@ public:
     void set_block_stopped(std::uint32_t frames) noexcept {
         if(!thread_.joinable())source_block_frames_=frames;
     }
+    void mark_callback(std::uint64_t index,std::uint64_t ns) noexcept {
+        timing_.mark(index,ns);
+    }
+    DelayReading delay_reading() const noexcept { return timing_.snapshot(); }
     void stop() noexcept;
     // Only the render worker calls the source; never call stop() from this thread.
     bool on_render_thread() const noexcept;
@@ -119,6 +124,7 @@ private:
     RenderQueueTracker render_queue_tracker_{};
     std::atomic<HRESULT> last_stream_hresult_{S_OK};
     ClockObservationChannel coherent_clock_{};
+    OutputTiming timing_{};
 };
 } // namespace modern_asio
 #endif
