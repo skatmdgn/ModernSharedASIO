@@ -1,4 +1,4 @@
-# ModernSharedASIO 0.3
+# ModernSharedASIO 0.3.1
 
 Windows x64에서 Cubase와 브라우저 소리를 함께 재생하는 실험용 ASIO 출력 드라이버입니다. 기존 Steinberg 드라이버와 별도로 **Modern Shared Audio**로 등록합니다.
 
@@ -12,10 +12,10 @@ Windows x64에서 Cubase와 브라우저 소리를 함께 재생하는 실험용
 
 ## 재생 테스트
 
-- 기본 512프레임에서 시작합니다. 설정창의 장치를 바꾸고 Apply를 누릅니다. 창을 다시 열면 [Playing]이 현재 열린 출력을 표시합니다. 선택한 항목은 선호 장치입니다.
+- 설정창은 Windows에서 활성 상태인 출력만 0.5초마다 갱신합니다. [Playing]은 현재 열린 장치를 나타냅니다. 장치를 선택하고 Apply를 누르면 재시작 없이 전환합니다.
 - 헤드셋을 분리하면 기본 출력으로 전환을 시도합니다. 다시 연결하면 선호 장치를 다시 사용합니다. Windows 기본 장치를 따르려면 첫 항목을 선택합니다. 전환 시 짧게 끊길 수 있습니다. 헤드셋 분리 시 스피커로 소리가 날 수 있습니다.
 - 초기 ASIO 레이트는 선택한 장치를 따릅니다. 세션 도중 44.1 ↔ 48 kHz 전환에는 Windows 공유 모드 SRC를 씁니다. 모노 통화 프로필과 녹음 입력은 지원하지 않습니다.
-- 128 / 256 / 512 / 1024프레임 변경 후에는 Cubase를 다시 시작하세요. 128, 256은 실험용입니다. 끊김이 있으면 512 또는 1024로 복구하세요.
+- ASIO 블록은 512프레임으로 고정됩니다. 이전 버전의 BlockFrames 값은 무시합니다. 선택 중인 장치가 분리되면 다른 출력을 선택하거나 재연결할 때까지 Apply가 비활성화됩니다.
 - 종료 기록은 %TEMP%\ModernSharedASIO-debug.log에 있습니다. rate, mix_rate, shared_src, switch_failures, last_switch_hr로 장치 전환을 확인합니다. handoffs는 재연결 성공 횟수이며 session_underrun_frames와 session_stream_errors는 전환 전후를 합산합니다. 다른 렌더 통계는 마지막 스트림 기준입니다.
 
 ## Engineering

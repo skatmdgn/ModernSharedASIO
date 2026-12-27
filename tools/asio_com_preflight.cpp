@@ -48,8 +48,8 @@ int wmain(int count,wchar_t** args) {
         if(channel_status!=ASE_OK || input!=0 || output!=2 ||
            asio->getBufferSize(&low,&high,&block,&step)!=ASE_OK ||
            low!=block || high!=block || step!=0 ||
-           (block!=128 && block!=256 && block!=512 && block!=1024) ||
-           asio->getDriverVersion()!=0x0300 || can_unload()!=S_FALSE) {
+           block!=512 ||
+           asio->getDriverVersion()!=0x0301 || can_unload()!=S_FALSE) {
             std::puts("COM channel, lifetime, version or fixed block contract failed.");
             hr=E_FAIL;
         }

@@ -7,6 +7,7 @@
 #endif
 #include "modern_asio/output_endpoint.hpp"
 #include "modern_asio/output_policy.hpp"
+#include "modern_asio/wasapi_shared_renderer.hpp"
 #include <audioclient.h>
 #include <initguid.h>
 #include <functiondiscoverykeys_devpkey.h>
@@ -21,10 +22,19 @@ namespace modern_asio {
 namespace {
 constexpr wchar_t kSettings[] = L"Software\\ModernSharedASIO";
 constexpr wchar_t kDeviceValue[] = L"OutputDeviceId";
-struct Choice { std::wstring id; std::wstring label; };
-struct Panel { std::vector<Choice> choices; unsigned selected{0}; long block{512}; };
+struct Choice {
+    std::wstring id, label;
+    bool operator==(const Choice&) const = default;
+};
+struct Panel {
+    IMMDeviceEnumerator* enumerator;
+    const WasapiSharedRenderer& renderer;
+    std::wstring pending;
+    std::vector<Choice> choices;
+    bool refreshing{false};
+};
 constexpr int kList = 101;
-constexpr int kBlock = 102;
+constexpr UINT_PTR kRefresh = 102;
 
 bool active_with_rate(IMMDevice* device, std::uint32_t rate) {
     if (!device) return false;
@@ -42,6 +52,65 @@ bool active_with_rate(IMMDevice* device, std::uint32_t rate) {
     return match;
 }
 
+// Only the modal UI thread enumerates these devices. No audio client activation.
+bool refresh_panel(HWND dialog, Panel& panel) {
+    if (panel.refreshing) return false;
+    panel.refreshing=true;
+    struct Reset { bool& flag; ~Reset(){flag=false;} } reset{panel.refreshing};
+    ComPtr<IMMDeviceCollection> devices;
+    if (FAILED(panel.enumerator->EnumAudioEndpoints(eRender,DEVICE_STATE_ACTIVE,
+                                                    devices.GetAddressOf()))) return false;
+    UINT count=0;
+    if (FAILED(devices->GetCount(&count))) return false;
+    const auto opened=panel.renderer.stream_running() ?
+        panel.renderer.opened_output_id() : std::wstring{};
+    std::vector<Choice> next{{{},L"Follow Windows default output (automatic)"}};
+    for (UINT i=0;i<count;++i) {
+        ComPtr<IMMDevice> device;
+        if (FAILED(devices->Item(i,device.GetAddressOf()))) continue;
+        DWORD state=0;
+        if (FAILED(device->GetState(&state)) || state!=DEVICE_STATE_ACTIVE) continue;
+        LPWSTR raw=nullptr;
+        if (FAILED(device->GetId(&raw))) continue;
+        std::wstring id(raw);
+        CoTaskMemFree(raw);
+        std::wstring name=L"Audio endpoint";
+        ComPtr<IPropertyStore> props;
+        if (SUCCEEDED(device->OpenPropertyStore(STGM_READ,props.GetAddressOf()))) {
+            PROPVARIANT value{};
+            if (SUCCEEDED(props->GetValue(PKEY_Device_FriendlyName,&value)) &&
+                value.vt==VT_LPWSTR && value.pwszVal) name=value.pwszVal;
+            PropVariantClear(&value);
+        }
+        if (id==opened) name=L"[Playing] "+name;
+        next.push_back({id,name});
+    }
+    if (next==panel.choices) return true;
+    HWND list=GetDlgItem(dialog,kList);
+    const auto top=SendMessageW(list,LB_GETTOPINDEX,0,0);
+    SendMessageW(list,WM_SETREDRAW,FALSE,0);
+    SendMessageW(list,LB_RESETCONTENT,0,0);
+    int selected=-1;
+    for (const auto& item : next) {
+        auto index=SendMessageW(list,LB_ADDSTRING,0,reinterpret_cast<LPARAM>(item.label.c_str()));
+        if (index<0) {
+            SendMessageW(list,LB_RESETCONTENT,0,0);
+            next.clear();
+            selected=-1;
+            break;
+        }
+        if (item.id==panel.pending) selected=static_cast<int>(index);
+    }
+    panel.choices.swap(next);
+    // Do not silently overwrite a temporarily disconnected preference with default.
+    if (top>0) SendMessageW(list,LB_SETTOPINDEX,top,0);
+    SendMessageW(list,LB_SETCURSEL,selected,0);
+    EnableWindow(GetDlgItem(dialog,IDOK),selected>=0);
+    SendMessageW(list,WM_SETREDRAW,TRUE,0);
+    InvalidateRect(list,nullptr,TRUE);
+    return selected>=0;
+}
+
 INT_PTR CALLBACK panel_proc(HWND dialog, UINT message, WPARAM wparam, LPARAM lparam) {
     if (message == WM_INITDIALOG) {
         auto* panel = reinterpret_cast<Panel*>(lparam);
@@ -53,8 +122,8 @@ INT_PTR CALLBACK panel_proc(HWND dialog, UINT message, WPARAM wparam, LPARAM lpa
         const int height = rect.bottom - rect.top;
         HINSTANCE instance = reinterpret_cast<HINSTANCE>(GetWindowLongPtrW(dialog, GWLP_HINSTANCE));
         HWND list = CreateWindowExW(WS_EX_CLIENTEDGE, L"LISTBOX", L"",
-            WS_CHILD | WS_VISIBLE | WS_VSCROLL | LBS_NOTIFY | LBS_NOINTEGRALHEIGHT,
-            12, 12, width - 24, height - 90, dialog,
+            WS_CHILD | WS_VISIBLE | WS_VSCROLL | WS_TABSTOP | LBS_NOTIFY | LBS_NOINTEGRALHEIGHT,
+            12, 12, width - 24, height - 56, dialog,
             reinterpret_cast<HMENU>(static_cast<INT_PTR>(kList)), instance, nullptr);
         HWND apply = CreateWindowExW(0, L"BUTTON", L"Apply",
             WS_CHILD | WS_VISIBLE | BS_DEFPUSHBUTTON, width - 184, height - 36,
@@ -64,36 +133,41 @@ INT_PTR CALLBACK panel_proc(HWND dialog, UINT message, WPARAM wparam, LPARAM lpa
             WS_CHILD | WS_VISIBLE, width - 94, height - 36,
             80, 25, dialog, reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDCANCEL)),
             instance, nullptr);
-        HWND label=CreateWindowExW(0,L"STATIC",L"ASIO frames (reload driver to apply)",
-            WS_CHILD|WS_VISIBLE,12,height-68,width-135,22,dialog,nullptr,instance,nullptr);
-        HWND combo=CreateWindowExW(0,L"COMBOBOX",L"",
-            WS_CHILD|WS_VISIBLE|WS_TABSTOP|CBS_DROPDOWNLIST,width-116,height-74,104,150,
-            dialog,reinterpret_cast<HMENU>(static_cast<INT_PTR>(kBlock)),instance,nullptr);
-        if (!label || !combo || !list || !apply || !cancel) { EndDialog(dialog, 0); return TRUE; }
+        if (!list || !apply || !cancel) { EndDialog(dialog,-1); return TRUE; }
         HFONT font = reinterpret_cast<HFONT>(GetStockObject(DEFAULT_GUI_FONT));
-        for (HWND child : {list, apply, cancel, label, combo})
+        for (HWND child : {list, apply, cancel})
             SendMessageW(child, WM_SETFONT, reinterpret_cast<WPARAM>(font), TRUE);
-        for(long size : {128L,256L,512L,1024L}) {
-            const auto text=std::to_wstring(size);
-            auto index=SendMessageW(combo,CB_ADDSTRING,0,reinterpret_cast<LPARAM>(text.c_str()));
-            SendMessageW(combo,CB_SETITEMDATA,index,size);
-            if(size==panel->block)SendMessageW(combo,CB_SETCURSEL,index,0);
-        }
-        for (const auto& choice : panel->choices)
-            SendMessageW(list, LB_ADDSTRING, 0, reinterpret_cast<LPARAM>(choice.label.c_str()));
-        SendMessageW(list, LB_SETCURSEL, panel->selected, 0);
+        EnableWindow(apply,FALSE);
+        refresh_panel(dialog,*panel);
+        if (!SetTimer(dialog,kRefresh,500,nullptr)) EndDialog(dialog,-1);
+        return TRUE;
+    }
+    auto* panel=reinterpret_cast<Panel*>(GetWindowLongPtrW(dialog,DWLP_USER));
+    if (message==WM_DESTROY) {
+        KillTimer(dialog,kRefresh);
+        return TRUE;
+    }
+    if (!panel) return FALSE;
+    if (message==WM_TIMER && wparam==kRefresh) {
+        refresh_panel(dialog,*panel);
         return TRUE;
     }
     if (message == WM_COMMAND) {
         const int command = LOWORD(wparam);
-        if (command == IDOK || (command == kList && HIWORD(wparam) == LBN_DBLCLK)) {
-            HWND list = GetDlgItem(dialog, kList);
-            const auto selected = SendMessageW(list, LB_GETCURSEL, 0, 0);
-            auto* panel=reinterpret_cast<Panel*>(GetWindowLongPtrW(dialog,DWLP_USER));
-            const auto idx=SendDlgItemMessageW(dialog,kBlock,CB_GETCURSEL,0,0);
-            if(panel && idx!=CB_ERR)panel->block=static_cast<long>(
-                SendDlgItemMessageW(dialog,kBlock,CB_GETITEMDATA,idx,0));
-            EndDialog(dialog, selected == LB_ERR ? 0 : selected + 1);
+        if (command==kList && HIWORD(wparam)==LBN_SELCHANGE) {
+            const auto selected=SendDlgItemMessageW(dialog,kList,LB_GETCURSEL,0,0);
+            if (selected>=0 && static_cast<std::size_t>(selected)<panel->choices.size()) {
+                panel->pending=panel->choices[selected].id;
+                EnableWindow(GetDlgItem(dialog,IDOK),TRUE);
+            }
+            return TRUE;
+        }
+        if (command==IDOK || (command==kList && HIWORD(wparam)==LBN_DBLCLK)) {
+            if (!refresh_panel(dialog,*panel)) return TRUE;
+            const auto selected=SendDlgItemMessageW(dialog,kList,LB_GETCURSEL,0,0);
+            if (selected>=0 && static_cast<std::size_t>(selected)<panel->choices.size() &&
+                panel->choices[selected].id==panel->pending)
+                EndDialog(dialog,selected+1);
             return TRUE;
         }
         if (command == IDCANCEL) { EndDialog(dialog, 0); return TRUE; }
@@ -167,7 +241,7 @@ bool route_still_active(IMMDeviceEnumerator* enumerator, const std::wstring& ope
     return SUCCEEDED(device->GetState(&state)) && state==DEVICE_STATE_ACTIVE;
 }
 
-bool show_output_device_panel(HWND parent, const std::wstring& opened, long block) {
+bool show_output_device_panel(HWND parent, const WasapiSharedRenderer& renderer) {
     // The Cubase UI thread can already be in either COM apartment.
     const HRESULT init = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
     if (FAILED(init) && init != RPC_E_CHANGED_MODE) return false;
@@ -176,49 +250,7 @@ bool show_output_device_panel(HWND parent, const std::wstring& opened, long bloc
     if (FAILED(CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr,
                                 CLSCTX_INPROC_SERVER, IID_PPV_ARGS(enumerator.GetAddressOf()))))
         return false;
-    Panel panel;
-    DWORD saved=0, bytes_read=sizeof(saved);
-    panel.block=block;
-    if(RegGetValueW(HKEY_CURRENT_USER,kSettings,L"BlockFrames",RRF_RT_REG_DWORD,
-            nullptr,&saved,&bytes_read)==ERROR_SUCCESS &&
-            (saved==128 || saved==256 || saved==512 || saved==1024))panel.block=saved;
-    panel.choices.push_back({{}, L"Follow Windows default output (automatic)"});
-    const auto selected_id = configured_output_device_id();
-    ComPtr<IMMDeviceCollection> devices;
-    if (SUCCEEDED(enumerator->EnumAudioEndpoints(eRender, DEVICE_STATEMASK_ALL,
-                                                  devices.GetAddressOf()))) {
-        UINT count = 0;
-        if (SUCCEEDED(devices->GetCount(&count))) {
-            for (UINT i = 0; i < count; ++i) {
-                ComPtr<IMMDevice> device;
-                if (FAILED(devices->Item(i, device.GetAddressOf()))) continue;
-                LPWSTR id = nullptr;
-                if (FAILED(device->GetId(&id))) continue;
-                std::wstring device_id{id};
-                CoTaskMemFree(id);
-                DWORD state = 0;
-                device->GetState(&state);
-                std::wstring name{L"Audio endpoint"};
-                ComPtr<IPropertyStore> properties;
-                if (SUCCEEDED(device->OpenPropertyStore(STGM_READ, properties.GetAddressOf()))) {
-                    PROPVARIANT value{};
-                    PropVariantInit(&value);
-                    if (SUCCEEDED(properties->GetValue(PKEY_Device_FriendlyName, &value)) &&
-                        value.vt == VT_LPWSTR && value.pwszVal)
-                        name.assign(value.pwszVal);
-                    PropVariantClear(&value);
-                }
-                if(device_id==opened)name=L"[Playing] "+name;
-                if (state != DEVICE_STATE_ACTIVE) name += L" (disconnected / disabled)";
-                panel.choices.push_back({device_id, name});
-                if (device_id == selected_id) panel.selected = static_cast<unsigned>(panel.choices.size() - 1);
-            }
-        }
-    }
-    if (!selected_id.empty() && panel.selected == 0) {
-        panel.choices.push_back({selected_id, L"Previously selected device (unavailable)"});
-        panel.selected = static_cast<unsigned>(panel.choices.size() - 1);
-    }
+    Panel panel{enumerator.Get(),renderer,configured_output_device_id(),{}};
     // No .rc resource or activation context is needed for this dialog.
     struct alignas(DWORD) Template {
         DLGTEMPLATE dialog{WS_CAPTION | WS_POPUP | WS_SYSMENU | DS_MODALFRAME, 0, 0, 0, 0, 265, 175};
@@ -239,12 +271,8 @@ bool show_output_device_panel(HWND parent, const std::wstring& opened, long bloc
     const auto bytes = static_cast<DWORD>((chosen.size() + 1) * sizeof(wchar_t));
     const auto written = RegSetValueExW(key, kDeviceValue, 0, REG_SZ,
                       reinterpret_cast<const BYTE*>(chosen.c_str()), bytes);
-    const DWORD frames=static_cast<DWORD>(panel.block);
-    const auto saved_block=written==ERROR_SUCCESS ?
-        RegSetValueExW(key,L"BlockFrames",0,REG_DWORD,
-            reinterpret_cast<const BYTE*>(&frames),sizeof(frames)):written;
     RegCloseKey(key);
-    return saved_block==ERROR_SUCCESS;
+    return written==ERROR_SUCCESS;
 }
 } // namespace modern_asio
 #endif
