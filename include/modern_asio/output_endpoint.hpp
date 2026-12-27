@@ -14,7 +14,7 @@ namespace modern_asio {
 std::wstring configured_output_device_id();
 HRESULT resolve_output_endpoint(IMMDeviceEnumerator* enumerator, IMMDevice** endpoint,
                                 std::wstring& opened_id,
-                                std::uint32_t required_sample_rate = 0);
+                                std::uint32_t required_sample_rate = 0, bool default_only = false);
 // A modal, native Windows selection dialog. Only called on the host control thread.
 bool show_output_device_panel(HWND parent);
 } // namespace modern_asio

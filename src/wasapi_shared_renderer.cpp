@@ -10,6 +10,7 @@
 #include "modern_asio/engine_demand.hpp"
 #include "modern_asio/float32_output_transfer.hpp"
 #include "modern_asio/output_endpoint.hpp"
+#include "modern_asio/output_policy.hpp"
 #include <audioclient.h>
 #include <avrt.h>
 #include <cmath>
@@ -123,7 +124,7 @@ void convert(float const* input, BYTE* dst, UINT32 frames, const FormatDesc& f) 
 } // namespace
 
 HRESULT WasapiSharedRenderer::start(std::uint32_t target_period_ms,
-                                    std::uint32_t expected_sample_rate) {
+                                    std::uint32_t expected_sample_rate, bool default_only) {
     if (target_period_ms > 20) return E_INVALIDARG;
     if (thread_.joinable()) return HRESULT_FROM_WIN32(ERROR_ALREADY_EXISTS);
     stop_event_ = CreateEventW(nullptr, TRUE, FALSE, nullptr);
@@ -151,8 +152,8 @@ HRESULT WasapiSharedRenderer::start(std::uint32_t target_period_ms,
     last_stream_hresult_.store(S_OK);
     coherent_clock_.reset_stopped();
     try {
-        thread_ = std::thread([this, target_period_ms, expected_sample_rate] {
-            thread_main(target_period_ms, expected_sample_rate);
+        thread_ = std::thread([this, target_period_ms, expected_sample_rate, default_only] {
+            thread_main(target_period_ms, expected_sample_rate, default_only);
         });
     } catch (...) {
         CloseHandle(stop_event_);
@@ -214,7 +215,7 @@ void WasapiSharedRenderer::publish_initialized(HRESULT hr, OutputInfo info,
     ready_cv_.notify_one();
 }
 void WasapiSharedRenderer::thread_main(std::uint32_t target_ms,
-                                      std::uint32_t expected_sample_rate) noexcept {
+                                      std::uint32_t expected_sample_rate, bool default_only) noexcept {
     CoInit com;
     if (FAILED(com.hr)) { publish_initialized(com.hr); return; }
     ComPtr<IMMDeviceEnumerator> devices;
@@ -224,7 +225,7 @@ void WasapiSharedRenderer::thread_main(std::uint32_t target_ms,
     ComPtr<IMMDevice> endpoint;
     std::wstring output_id;
     hr = resolve_output_endpoint(devices.Get(), endpoint.GetAddressOf(),
-                                 output_id, expected_sample_rate);
+                                 output_id, expected_sample_rate, default_only);
     if (FAILED(hr)) { publish_initialized(hr); return; }
     ComPtr<IAudioClient> client;
     hr = endpoint->Activate(__uuidof(IAudioClient), CLSCTX_INPROC_SERVER,
@@ -233,14 +234,28 @@ void WasapiSharedRenderer::thread_main(std::uint32_t target_ms,
     CoTaskFormat mix;
     hr = client->GetMixFormat(&mix.value);
     if (FAILED(hr)) { publish_initialized(hr); return; }
+    // Recheck the actual format. A Windows format change can race the probe.
+    if (!mix.value) { publish_initialized(E_UNEXPECTED); return; }
+    const auto mix_rate = mix.value->nSamplesPerSec;
+    const auto path = output_path(expected_sample_rate, mix_rate, mix.value->nChannels);
+    if (path == OutputPath::unavailable) {
+        publish_initialized(AUDCLNT_E_UNSUPPORTED_FORMAT); return;
+    }
+    const bool convert_rate = path == OutputPath::shared_src;
+    if (convert_rate) {
+        // Keep the client and FIFO in session frames. Windows converts to mix_rate.
+        mix.value->nSamplesPerSec = expected_sample_rate;
+        mix.value->nAvgBytesPerSec = expected_sample_rate * mix.value->nBlockAlign;
+    }
     const auto fmt = describe(mix.value);
     if (fmt.kind == Kind::unsupported) { publish_initialized(AUDCLNT_E_UNSUPPORTED_FORMAT); return; }
 
     OutputInfo info{};
     info.sample_rate = mix.value->nSamplesPerSec;
+    info.mix_rate = mix_rate;
     info.channels = mix.value->nChannels;
     ComPtr<IAudioClient3> modern;
-    if (SUCCEEDED(client.As(&modern))) {
+    if (!convert_rate && SUCCEEDED(client.As(&modern))) {
         UINT32 d=0, f=0, min=0, max=0;
         if (SUCCEEDED(modern->GetSharedModeEnginePeriod(mix.value, &d, &f, &min, &max))) {
             const auto period = choose_shared_period({d,f,min,max}, info.sample_rate, target_ms);
@@ -258,7 +273,10 @@ void WasapiSharedRenderer::thread_main(std::uint32_t target_ms,
         hr = endpoint->Activate(__uuidof(IAudioClient), CLSCTX_INPROC_SERVER,
                                 nullptr, reinterpret_cast<void**>(client.GetAddressOf()));
         if (FAILED(hr)) { publish_initialized(hr); return; }
-        hr = client->Initialize(AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
+        DWORD flags = AUDCLNT_STREAMFLAGS_EVENTCALLBACK;
+        if (convert_rate)
+            flags |= AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY;
+        hr = client->Initialize(AUDCLNT_SHAREMODE_SHARED, flags,
                                 0, 0, mix.value, nullptr);
         if (FAILED(hr)) { publish_initialized(hr); return; }
     }
@@ -305,7 +323,14 @@ void WasapiSharedRenderer::thread_main(std::uint32_t target_ms,
         if (padding > info.buffer_frames) return E_UNEXPECTED;
         const UINT32 frames = info.buffer_frames - padding;
         if (!frames) return S_OK;
-        if(allow_host_callback && asynchronous_source_) {
+        if (!allow_host_callback) {
+            // The producer survives live handoff. Never drain it before Start succeeds.
+            BYTE* silent = nullptr;
+            result = render->GetBuffer(frames, &silent);
+            if (FAILED(result)) return result;
+            return render->ReleaseBuffer(frames, AUDCLNT_BUFFERFLAGS_SILENT);
+        }
+        if(asynchronous_source_) {
             // A sampled queue snapshot, not a measurement of physical latency.
             render_queue_tracker_.observe(queue_.available_frames(),frames,
                 render_events_.load(std::memory_order_relaxed));
@@ -396,6 +421,9 @@ void WasapiSharedRenderer::thread_main(std::uint32_t target_ms,
     if (FAILED(hr)) { publish_initialized(hr); return; }
     ClientStopOwner stop_client{client.Get()};
     stream_running_.store(true, std::memory_order_release);
+    // Signal the producer before the control thread builds its device monitor.
+    if (asynchronous_source_ && source_ && !source_(source_context_))
+        producer_failures_.fetch_add(1,std::memory_order_relaxed);
     publish_initialized(S_OK, info, output_id);
 
     HANDLE events[2]{stop_event_, audio_event.value};

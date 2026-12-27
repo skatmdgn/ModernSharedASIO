@@ -225,7 +225,14 @@ public:
         // Protect buffer state before the audio engine can start rendering.
         playing_.store(true,std::memory_order_release);
         start_wall_ns_=qpc_ns();
+        switch_failures_=0;
+        last_switch_error_=S_OK;
         auto hr=render_.start(requested_period_ms_, rate_);
+        if(FAILED(hr) && !modern_asio::configured_output_device_id().empty()){
+            ++switch_failures_;
+            last_switch_error_=hr;
+            hr=render_.start(requested_period_ms_,rate_,true);
+        }
         if(FAILED(hr)){
             render_.stop();
             stop_producer();
@@ -258,15 +265,14 @@ public:
             playing_.store(false,std::memory_order_release);
             return ASE_NoMemory;
         }
-        // Wake DSP producer for the next render event.
-        if(producer_wake_event_)SetEvent(producer_wake_event_);
         return ASE_OK;
     }
     ASIOError stop() override {
         // Joining ourselves from a host callback is forbidden.
-        if(render_.on_render_thread() ||
-           (producer_thread_.joinable() &&
-            producer_thread_.get_id()==std::this_thread::get_id()))
+        // The render worker only signals an event and cannot invoke this method.
+        // Its std::thread may be under replacement until stop_monitor joins.
+        if(producer_thread_.joinable() &&
+           producer_thread_.get_id()==std::this_thread::get_id())
             return ASE_InvalidMode;
         const bool was_playing=playing_.load(std::memory_order_acquire);
         stop_monitor();
@@ -385,24 +391,37 @@ private:
         ComPtr<IMMDeviceEnumerator> enumerator;
         if(SUCCEEDED(CoCreateInstance(__uuidof(MMDeviceEnumerator),nullptr,
                 CLSCTX_INPROC_SERVER,IID_PPV_ARGS(enumerator.GetAddressOf())))) {
+            std::wstring failed_id;
+            ULONGLONG retry_at=0;
             while(WaitForSingleObject(monitor_stop_event_,300)==WAIT_TIMEOUT) {
                 ComPtr<IMMDevice> effective;
                 std::wstring id;
                 const auto resolved=modern_asio::resolve_output_endpoint(
                     enumerator.Get(),effective.GetAddressOf(),id,rate_);
                 if(FAILED(resolved))continue; // No compatible active device yet.
-                if(id==render_.opened_output_id() && render_.stream_running())continue;
-                // This worker owns reconfiguration; ASIO callback thread is not stopped.
+                if(id!=failed_id) failed_id.clear();
+                if(render_.stream_running()){
+                    if(id==render_.opened_output_id())continue;
+                    if(id==failed_id && GetTickCount64()<retry_at)continue;
+                }
                 render_.stop();
+                if(WaitForSingleObject(monitor_stop_event_,0)!=WAIT_TIMEOUT)break;
                 const auto restarted=render_.start(requested_period_ms_,rate_);
-                if(FAILED(restarted)) {
-                    // Device could disappear between resolution and activation.
-                    // Retry on the next poll, including after USB/Bluetooth reconnect.
+                if(SUCCEEDED(restarted)){
+                    failed_id.clear();
                     continue;
                 }
-                if(producer_wake_event_)SetEvent(producer_wake_event_);
+                ++switch_failures_;
+                last_switch_error_=restarted;
+                failed_id=id;
+                retry_at=GetTickCount64()+30000;
+                // Keep producing on the default if the selected device cannot start.
+                if(WaitForSingleObject(monitor_stop_event_,0)==WAIT_TIMEOUT &&
+                   !modern_asio::configured_output_device_id().empty())
+                    render_.start(requested_period_ms_,rate_,true);
             }
         }
+        enumerator.Reset();
         if(SUCCEEDED(com))CoUninitialize();
     }
     static bool request_audio(void* raw) noexcept {
@@ -565,7 +584,7 @@ private:
         const auto info=render_.device_info();
         const auto stats=render_.stats();
         const auto timing=callback_timings_.snapshot_stopped();
-        char line[2400]{};
+        char line[3072]{};
         const int bytes=std::snprintf(
             line,sizeof(line),
             "ASIO_STOP rate=%u block_frames=%ld requested_period_ms=%u "
@@ -589,7 +608,8 @@ private:
             "render_queue_samples=%llu render_queue_min_frames=%llu "
             "render_queue_max_frames=%llu render_queue_below_demand_events=%llu "
             "render_queue_first_low_event=%llu "
-            "wasapi_stream_latency_100ns=%llu\n",
+            "wasapi_stream_latency_100ns=%llu mix_rate=%u shared_src=%u "
+            "switch_failures=%u last_switch_hr=0x%08lx\n",
             rate_,kFrames,requested_period_ms_,info.period_frames,info.buffer_frames,
             static_cast<unsigned long long>(callback_count_.load()),
             static_cast<unsigned long long>(max_callback_us_.load()),
@@ -642,7 +662,9 @@ private:
             static_cast<unsigned long long>(stats.render_queue_max_frames),
             static_cast<unsigned long long>(stats.render_queue_below_demand_events),
             static_cast<unsigned long long>(stats.render_queue_first_low_event),
-            static_cast<unsigned long long>(info.stream_latency_100ns));
+            static_cast<unsigned long long>(info.stream_latency_100ns),
+            info.mix_rate, unsigned(info.mix_rate && info.mix_rate!=info.sample_rate),
+            switch_failures_,static_cast<unsigned long>(last_switch_error_));
         if(bytes>0 && static_cast<std::size_t>(bytes)<sizeof(line)) {
             DWORD written=0;
             WriteFile(file,line,static_cast<DWORD>(bytes),&written,nullptr);
@@ -676,6 +698,8 @@ private:
     HANDLE producer_stop_event_{nullptr};
     HANDLE producer_wake_event_{nullptr};
     std::thread producer_thread_;
+    unsigned switch_failures_{0};
+    HRESULT last_switch_error_{S_OK};
     HANDLE monitor_stop_event_{nullptr};
     std::thread monitor_thread_;
     std::atomic<bool> playing_{false};

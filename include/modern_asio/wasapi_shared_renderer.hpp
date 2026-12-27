@@ -27,6 +27,7 @@ struct OutputInfo {
     std::uint32_t period_frames{0};
     std::uint64_t stream_latency_100ns{0};
     bool iaudio_client3{false};
+    std::uint32_t mix_rate{0};
 };
 struct OutputStats {
     std::uint64_t render_events{0};
@@ -70,7 +71,7 @@ public:
     // target_period_ms=0 selects Windows default; 3 or 5 requests a smaller period.
     // NEVER acquires WASAPI exclusive mode.
     HRESULT start(std::uint32_t target_period_ms = 0,
-                  std::uint32_t expected_sample_rate = 0);
+                  std::uint32_t expected_sample_rate = 0, bool default_only = false);
     void stop() noexcept;
     // Only the render worker calls the source; never call stop() from this thread.
     bool on_render_thread() const noexcept;
@@ -81,7 +82,7 @@ public:
     bool read_clock_observation(ClockObservation& out) const noexcept;
 
 private:
-    void thread_main(std::uint32_t period_ms, std::uint32_t expected_sample_rate) noexcept;
+    void thread_main(std::uint32_t period_ms, std::uint32_t expected_sample_rate, bool default_only) noexcept;
     void publish_initialized(HRESULT hr, OutputInfo info = {},
                              const std::wstring& output_id = {}) noexcept;
     SpscStereoRing& queue_;

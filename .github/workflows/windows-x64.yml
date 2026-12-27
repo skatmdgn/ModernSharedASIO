@@ -1,0 +1,24 @@
+name: Windows x64 driver checks
+on:
+  push:
+    branches: [main, integration/windows-audio-v03]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  driver:
+    runs-on: windows-2022
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: audiosdk/asio
+          ref: 496a0765b8bb9c26f764f22f9a9712a937177db2
+          path: asio-sdk
+          persist-credentials: false
+      - run: cmake -S . -B build -A x64 -DMSA_BUILD_ASIO_DLL=ON "-DASIO_SDK_DIR=$PWD/asio-sdk"
+      - run: cmake --build build --config Release --parallel 4
+      - run: ctest --test-dir build -C Release --output-on-failure

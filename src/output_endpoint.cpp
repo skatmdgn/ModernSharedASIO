@@ -6,6 +6,7 @@
 #define NOMINMAX
 #endif
 #include "modern_asio/output_endpoint.hpp"
+#include "modern_asio/output_policy.hpp"
 #include <audioclient.h>
 #include <functiondiscoverykeys_devpkey.h>
 #include <propsys.h>
@@ -27,15 +28,14 @@ bool active_with_rate(IMMDevice* device, std::uint32_t rate) {
     if (!device) return false;
     DWORD state = 0;
     if (FAILED(device->GetState(&state)) || state != DEVICE_STATE_ACTIVE) return false;
-    if (!rate) return true;
     ComPtr<IAudioClient> audio;
     if (FAILED(device->Activate(__uuidof(IAudioClient), CLSCTX_INPROC_SERVER,
                                 nullptr, reinterpret_cast<void**>(audio.GetAddressOf()))))
         return false;
     WAVEFORMATEX* mix = nullptr;
     const HRESULT hr = audio->GetMixFormat(&mix);
-    const bool match = SUCCEEDED(hr) && mix && mix->nSamplesPerSec == rate &&
-                       mix->nChannels >= 2;
+    const bool match = SUCCEEDED(hr) && mix && output_path(rate, mix->nSamplesPerSec, mix->nChannels)
+                       != OutputPath::unavailable;
     CoTaskMemFree(mix);
     return match;
 }
@@ -103,13 +103,13 @@ std::wstring configured_output_device_id() {
 
 HRESULT resolve_output_endpoint(IMMDeviceEnumerator* enumerator, IMMDevice** output,
                                 std::wstring& opened_id,
-                                std::uint32_t required_rate) {
+                                std::uint32_t required_rate, bool default_only) {
     if (!enumerator || !output) return E_POINTER;
     *output = nullptr;
     opened_id.clear();
     ComPtr<IMMDevice> device;
     const auto preferred = configured_output_device_id();
-    if (!preferred.empty()) {
+    if (!default_only && !preferred.empty()) {
         if (SUCCEEDED(enumerator->GetDevice(preferred.c_str(), device.GetAddressOf())) &&
             !active_with_rate(device.Get(), required_rate))
             device.Reset();
