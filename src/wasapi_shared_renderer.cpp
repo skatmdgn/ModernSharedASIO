@@ -288,6 +288,9 @@ void WasapiSharedRenderer::thread_main(std::uint32_t target_ms,
     if (FAILED(hr) || info.buffer_frames == 0) {
         publish_initialized(FAILED(hr) ? hr : E_FAIL); return;
     }
+    REFERENCE_TIME duration=0;
+    if (SUCCEEDED(client->GetDevicePeriod(&duration,nullptr)) && duration>0 && duration<=1000000)
+        info.default_period_frames=static_cast<unsigned>((duration*info.sample_rate+9999999)/10000000);
     REFERENCE_TIME latency = 0;
     if (SUCCEEDED(client->GetStreamLatency(&latency)) && latency > 0)
         info.stream_latency_100ns = static_cast<std::uint64_t>(latency);
@@ -421,6 +424,7 @@ void WasapiSharedRenderer::thread_main(std::uint32_t target_ms,
         const auto release_hr=render->ReleaseBuffer(frames,0);
         if(SUCCEEDED(release_hr)) {
             if(!missing_this_event)timing_.record(observed_delay);
+            else timing_.reset_stream();
             if(signal)signal_tick_.store(GetTickCount64(),std::memory_order_relaxed);
             submitted_frames_.fetch_add(frames,std::memory_order_relaxed);
             if(native_direct)

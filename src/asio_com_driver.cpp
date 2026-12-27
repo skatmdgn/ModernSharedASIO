@@ -211,7 +211,7 @@ public:
         return initialized_?ASIOTrue:ASIOFalse;
     }
     void getDriverName(char* s) override {put_text(s,"Modern Shared Audio",32);}
-    long getDriverVersion() override {return 0x0500;}
+    long getDriverVersion() override {return 0x0501;}
     void getErrorMessage(char* s) override {put_text(s,error_,124);}
     ASIOError start() override {
         if(!initialized_||!prepared_||playing_)return ASE_InvalidMode;
@@ -286,6 +286,7 @@ public:
             put_text(error_,"Device mix sample rate changed; reload driver",sizeof(error_));
             return ASE_NoClock;
         }
+        bind_stream();
         // Observe endpoint hotplug/default changes and panel selection on a separate
         // control thread. Never create/destroy WASAPI clients in the ASIO callback.
         monitor_stop_event_=CreateEventW(nullptr,TRUE,FALSE,nullptr);
@@ -398,6 +399,9 @@ public:
         load_profile();
         callback_copy_=*cb;
         callbacks_=&callback_copy_;
+        latency_notice_.store(false);
+        notify_supported_=cb->asioMessage &&
+            cb->asioMessage(kAsioSelectorSupported,kAsioLatenciesChanged,nullptr,nullptr)==1;
         // Diagnostic switch for real Cubase TimeInfo-vs-legacy A/B tests.
         disable_time_info_=configured_disable_time_info();
         time_info_=!disable_time_info_ && cb->asioMessage && cb->bufferSwitchTimeInfo &&
@@ -436,8 +440,13 @@ private:
     struct SavedTiming {
         DWORD reserve{},delay{};
     };
-    // Only touched while both audio threads are stopped. Separate settings
-    // by output endpoint, ASIO rate/block, queue override and requested period.
+    // Control thread owns the profile until monitor starts, then again after join.
+    modern_asio::CalibrationWindow window_{};
+    std::uint64_t budget_base_{},error_base_{};
+    unsigned mix_rate_{};
+    bool segment_open_{},saved_live_{},notify_supported_{};
+    std::atomic<bool> latency_notice_{false};
+    LONG trim_{};
     std::wstring profile_device_,profile_value_;
     unsigned default_period_{0},reserve_{0},next_reserve_{0},blocks_{2};
     std::atomic<long> reported_frames_{1024};
@@ -445,7 +454,25 @@ private:
     void load_profile() {
         requested_period_ms_=configured_period_ms();
         blocks_=configured_queue_target_blocks();
-        profile_value_=L"Timing1."+profile_device_+L"."+std::to_wstring(rate_)+L"."+
+        read_profile();
+    }
+    void bind_stream() {
+        const auto previous=reported_frames_.load();
+        const auto info=render_.device_info();
+        profile_device_=render_.opened_output_id();
+        mix_rate_=info.mix_rate;
+        default_period_=info.default_period_frames;
+        window_={};
+        saved_live_=false;
+        segment_open_=!profile_device_.empty();
+        budget_base_=over_budget_callbacks_.load();
+        error_base_=callback_errors_.load();
+        read_profile();
+        if(previous!=reported_frames_.load())latency_notice_.store(true);
+    }
+    void read_profile() {
+        const auto src=mix_rate_ && mix_rate_!=rate_ ? L"@src"+std::to_wstring(mix_rate_) : L"";
+        profile_value_=L"Timing1."+profile_device_+src+L"."+std::to_wstring(rate_)+L"."+
             std::to_wstring(frames_)+L"."+std::to_wstring(blocks_)+L"."+
             std::to_wstring(requested_period_ms_)+L"."+std::to_wstring(default_period_);
         SavedTiming saved{};
@@ -456,34 +483,41 @@ private:
         reserve_=next_reserve_=saved.reserve;
         queue_target_frames_=modern_asio::session_target(frames_,rate_,blocks_)+reserve_*frames_;
         learned_=saved.delay>=static_cast<unsigned>(frames_) && saved.delay<=rate_/2;
-        LONG trim=0;
-        DWORD trim_size=sizeof(trim);
-        if(learned_ && RegGetValueW(HKEY_CURRENT_USER,kPrefs,(L"Trim."+profile_value_).c_str(),
-           RRF_RT_REG_DWORD,nullptr,&trim,&trim_size)!=ERROR_SUCCESS)trim=0;
-        const auto calibrated=modern_asio::corrected_delay(saved.delay,trim,rate_);
-        reported_frames_.store(static_cast<long>(learned_?calibrated:queue_target_frames_+
+        trim_=0;
+        DWORD trim_size=sizeof(trim_);
+        if(RegGetValueW(HKEY_CURRENT_USER,kPrefs,(L"Trim."+profile_value_).c_str(),
+           RRF_RT_REG_DWORD,nullptr,&trim_,&trim_size)!=ERROR_SUCCESS)trim_=0;
+        const auto calibrated=modern_asio::corrected_delay(saved.delay,trim_,rate_);
+        reported_frames_.store(static_cast<long>(learned_?calibrated:queue_target_frames_.load()+
             (default_period_?default_period_:(rate_+99)/100)),std::memory_order_release);
     }
     void finish_profile() {
-        if(profile_device_.empty() || handoffs_ || switch_failures_ ||
-           render_.opened_output_id()!=profile_device_)return;
+        observe_profile(true);
+        segment_open_=false;
+    }
+    void observe_profile(bool closing=false) {
+        if(!segment_open_ || (saved_live_ && !closing))return;
         const auto stats=render_.stats();
-        if(stats.errors || stats.producer_failures || callback_errors_.load() ||
-           stats.submitted_frames<5ULL*rate_)return;
-        const auto reading=render_.delay_reading();
+        if(stats.errors || stats.producer_failures || callback_errors_.load()!=error_base_)return;
         const auto misses=stats.underrun_events-(stats.first_underrun_render_event==1 && stats.underrun_events?1:0);
-        next_reserve_=modern_asio::next_reserve(reserve_,stats.submitted_frames,
-                    rate_,frames_,misses,over_budget_callbacks_.load());
+        if(closing)next_reserve_=modern_asio::next_reserve(reserve_,stats.submitted_frames,
+                    rate_,frames_,misses,over_budget_callbacks_.load()-budget_base_);
         const bool changed=next_reserve_!=reserve_;
-        if(!changed && (misses || !reading.reliable(rate_) ||
-                        reading.median<static_cast<unsigned>(frames_)))return;
+        if(saved_live_ && !changed)return;
+        const auto reading=render_.delay_reading();
+        if(!changed && !window_.ready(stats.submitted_frames,misses,rate_,frames_,reading))return;
         SavedTiming saved{next_reserve_,changed?0u:reading.median};
         HKEY key=nullptr;
         if(RegCreateKeyExW(HKEY_CURRENT_USER,kPrefs,0,nullptr,0,KEY_SET_VALUE,
                            nullptr,&key,nullptr)!=ERROR_SUCCESS)return;
         if(RegSetValueExW(key,profile_value_.c_str(),0,REG_BINARY,
             reinterpret_cast<const BYTE*>(&saved),sizeof(saved))==ERROR_SUCCESS && !changed)
+        {
             reg_text(key,L"LastValidTiming",profile_value_.c_str());
+            saved_live_=learned_=true;
+            const auto delay=static_cast<long>(modern_asio::corrected_delay(saved.delay,trim_,rate_));
+            if(!closing && reported_frames_.exchange(delay)!=delay)latency_notice_.store(true);
+        }
         RegCloseKey(key);
     }
     bool request_block(long size) {
@@ -513,6 +547,7 @@ private:
             std::wstring failed_id;
             ULONGLONG retry_at=0;
             while(WaitForSingleObject(monitor_stop_event_,300)==WAIT_TIMEOUT) {
+                if(render_.stream_running())observe_profile();
                 // A healthy, unchanged route needs no additional audio clients.
                 if(render_.stream_running() && modern_asio::route_still_active(
                        enumerator.Get(),render_.opened_output_id()))continue;
@@ -527,6 +562,7 @@ private:
                     if(id==failed_id && GetTickCount64()<retry_at)continue;
                 }
                 render_.stop();
+                finish_profile();
                 // The next start resets render stats. Accumulate only after join.
                 const auto ended=render_.stats();
                 previous_missing_+=ended.underrun_frames;
@@ -534,6 +570,7 @@ private:
                 if(WaitForSingleObject(monitor_stop_event_,0)!=WAIT_TIMEOUT)break;
                 const auto restarted=render_.start(requested_period_ms_,rate_);
                 if(SUCCEEDED(restarted)){
+                    bind_stream();
                     ++handoffs_;
                     failed_id.clear();
                     continue;
@@ -545,8 +582,10 @@ private:
                 // Keep producing on the default if the selected device cannot start.
                 if(WaitForSingleObject(monitor_stop_event_,0)==WAIT_TIMEOUT &&
                    !modern_asio::configured_output_device_id().empty() &&
-                   SUCCEEDED(render_.start(requested_period_ms_,rate_,true)))
+                   SUCCEEDED(render_.start(requested_period_ms_,rate_,true))){
+                    bind_stream();
                     ++handoffs_;
+                }
             }
         }
         enumerator.Reset();
@@ -592,10 +631,11 @@ private:
                 callback_errors_.fetch_add(1,std::memory_order_relaxed);
                 break;
             }
+            const auto target=queue_target_frames_.load();
             const auto planned=modern_asio::producer_blocks_to_fill(
                 fifo_.available_frames(),fifo_.capacity_frames(),
                 static_cast<std::size_t>(frames_),
-                queue_target_frames_,8);
+                target,8);
             for(std::size_t i=0;i<planned;++i){
                 if(WaitForSingleObject(producer_stop_event_,0)==WAIT_OBJECT_0)
                     break;
@@ -605,7 +645,7 @@ private:
                         const auto delay=pace.delay(now);
                         if(!delay){
                             pace.started(now,modern_asio::rebuild_reserve(
-                                fifo_.available_frames(),queue_target_frames_,frames_));
+                                fifo_.available_frames(),target,frames_));
                             break;
                         }
                         LARGE_INTEGER due{};
@@ -632,6 +672,10 @@ private:
     bool produce_one_block() noexcept {
         // Only the ASIO producer thread calls Cubase host callbacks.
         if(!prepared_||!callbacks_)return false;
+        if(notify_supported_ && latency_notice_.exchange(false)){
+            try { callbacks_->asioMessage(kAsioLatenciesChanged,0,nullptr,nullptr); }
+            catch(...) { notify_supported_=false; }
+        }
         const long index=buffer_index_;
         const auto block_frame=callback_timeline_.current();
         const auto tick=qpc_ns();
@@ -782,7 +826,7 @@ private:
             static_cast<unsigned long long>(stats.errors),
             static_cast<unsigned long long>(stats.producer_failures),
             static_cast<unsigned long>(stats.last_stream_hresult),
-            static_cast<unsigned long long>(queue_target_frames_),
+            static_cast<unsigned long long>(queue_target_frames_.load()),
             time_info_ ? 1u : 0u,
             static_cast<unsigned long long>(latency_queries_.load()),
             last_reported_latency_.load(),
@@ -845,7 +889,7 @@ private:
     bool paced_{false};
     std::atomic<ULONG> ref_{1};
     std::uint32_t requested_period_ms_{5};
-    std::size_t queue_target_frames_{2*static_cast<std::size_t>(frames_)};
+    std::atomic<std::size_t> queue_target_frames_{2*static_cast<std::size_t>(frames_)};
     std::atomic<std::uint64_t> callback_count_{0};
     modern_asio::CallbackTimingTracker callback_timings_{};
     std::atomic<std::uint64_t> max_callback_us_{0};

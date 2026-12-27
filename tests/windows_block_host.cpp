@@ -6,7 +6,10 @@
 namespace {
 ASIOBufferInfo channels[2]{};
 long block=0, count=0, resets=0;
-long host_message(long selector,long,void*,double*){
+long notices=0;
+long host_message(long selector,long value,void*,double*){
+    if(selector==kAsioSelectorSupported)return value==kAsioLatenciesChanged;
+    if(selector==kAsioLatenciesChanged){++notices;return 1;}
     if(selector!=kAsioResetRequest)return 0;
     ++resets;
     return 1;
@@ -88,9 +91,12 @@ struct TestHost {
             long low,high,pref,step;
             REQUIRE(d.getBufferSize(&low,&high,&pref,&step)==ASE_OK);
             REQUIRE(low==128 && high==1024 && step==-1 && pref==next);
+            const auto prior=notices;
+            d.latency_notice_.store(true);
             float out[2048]{};
             for(long j=0;j<64;++j){
                 REQUIRE(d.produce_one_block());
+                REQUIRE(notices==prior+1);
                 modern_asio::AsioBlockStamp observed{};
                 REQUIRE(d.callback_stamp_.read(observed));
                 REQUIRE(observed.frame==j*n);

@@ -11,6 +11,18 @@ int main(){
     CHECK(corrected_delay(960,16000,48000)==960);
     OutputTiming timing;
     for(unsigned rate:{44100u,48000u})for(unsigned b:{128u,256u,512u,1024u}){
+        CalibrationWindow w;
+        DelayReading ok{2*b,10,31};
+        CHECK(!w.ready(5*rate-1,0,rate,b,ok));
+        CHECK(!w.ready(5*rate,0,rate,b,{2*b,10,30}));
+        CHECK(!w.ready(5*rate,0,rate,b,{b-1,10,63}));
+        CHECK(!w.ready(5*rate,0,rate,b,{2*b,rate/200+1,63}));
+        CHECK(w.ready(5*rate,0,rate,b,ok));
+        CHECK(!w.ready(6*rate,1,rate,b,ok));
+        CHECK(!w.ready(11*rate-1,1,rate,b,ok));
+        CHECK(w.ready(11*rate,1,rate,b,ok));
+        w={};
+        CHECK(!w.ready(rate,0,rate,b,ok));
         timing.reset_stream();
         for(unsigned n=0;n<2000;++n){
             const auto ns=1000000000ULL+n*1000000ULL;

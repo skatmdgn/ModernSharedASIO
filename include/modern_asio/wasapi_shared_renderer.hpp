@@ -29,6 +29,7 @@ struct OutputInfo {
     std::uint64_t stream_latency_100ns{0};
     bool iaudio_client3{false};
     std::uint32_t mix_rate{0};
+    std::uint32_t default_period_frames{0};
 };
 struct OutputStats {
     std::uint64_t render_events{0};

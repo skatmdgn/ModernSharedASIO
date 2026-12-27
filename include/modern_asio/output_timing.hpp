@@ -74,8 +74,22 @@ private:
     unsigned count_{0};
 };
 
-// A change only affects the next session. Never vary the host compensation
-// or FIFO target mid-song. Ignore isolated startup misses and brief runs.
+// Called only on the control thread. A gap restarts the quiet interval.
+struct CalibrationWindow {
+    std::uint64_t last_misses{}, start{};
+    bool ready(std::uint64_t submitted, std::uint64_t misses, unsigned rate,
+               unsigned block, DelayReading reading) noexcept {
+        if(misses!=last_misses || submitted<start){
+            last_misses=misses;
+            start=submitted;
+            return false;
+        }
+        return rate && block && submitted-start>=5ULL*rate &&
+               reading.reliable(rate) && reading.median>=block;
+    }
+};
+
+// Keep the FIFO target fixed within each stream.
 inline unsigned next_reserve(unsigned current, std::uint64_t audio_frames,
                              unsigned rate, unsigned block, std::uint64_t misses,
                              std::uint64_t over_budget) noexcept {
