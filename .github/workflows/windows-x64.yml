@@ -22,15 +22,16 @@ jobs:
       - name: Build Release and run CTest with the local installer
         shell: powershell
         run: ./scripts/setup.ps1 -CheckOnly
-      - name: Verify legacy buffer settings cannot change the 512 frame contract
+      - name: Verify all preferred buffer sizes and invalid setting recovery
         shell: powershell
         run: |
           $settings='HKCU:\Software\ModernSharedASIO'
           New-Item -Path $settings -Force | Out-Null
-          foreach ($frames in 128,256,512,1024) {
-            New-ItemProperty -Path $settings -Name BlockFrames -Value $frames -PropertyType DWord -Force | Out-Null
-            & .\build-v03\Release\modern_asio_preflight.exe .\build-v03\Release\ModernSharedASIO.dll
-            if ($LASTEXITCODE -ne 0) { throw "Legacy $frames setting failed" }
+          foreach ($frames in 128,256,512,1024,300) {
+            New-ItemProperty -Path $settings -Name PreferredFramesV4 -Value $frames -PropertyType DWord -Force | Out-Null
+            $expected=if ($frames -eq 300) {512} else {$frames}
+            & .\build-v03\Release\modern_asio_preflight.exe .\build-v03\Release\ModernSharedASIO.dll $expected
+            if ($LASTEXITCODE -ne 0) { throw "Preferred $frames setting failed" }
           }
       - name: Check fresh install, repeated install, update and rollback on the temporary runner
         shell: powershell

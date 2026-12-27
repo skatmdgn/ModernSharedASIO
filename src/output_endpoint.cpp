@@ -31,9 +31,11 @@ struct Panel {
     const WasapiSharedRenderer& renderer;
     std::wstring pending;
     std::vector<Choice> choices;
+    long active, requested;
     bool refreshing{false};
 };
 constexpr int kList = 101;
+constexpr int kSize = 103;
 constexpr UINT_PTR kRefresh = 102;
 
 bool active_with_rate(IMMDevice* device, std::uint32_t rate) {
@@ -123,7 +125,7 @@ INT_PTR CALLBACK panel_proc(HWND dialog, UINT message, WPARAM wparam, LPARAM lpa
         HINSTANCE instance = reinterpret_cast<HINSTANCE>(GetWindowLongPtrW(dialog, GWLP_HINSTANCE));
         HWND list = CreateWindowExW(WS_EX_CLIENTEDGE, L"LISTBOX", L"",
             WS_CHILD | WS_VISIBLE | WS_VSCROLL | WS_TABSTOP | LBS_NOTIFY | LBS_NOINTEGRALHEIGHT,
-            12, 12, width - 24, height - 56, dialog,
+            12, 12, width - 24, height - 96, dialog,
             reinterpret_cast<HMENU>(static_cast<INT_PTR>(kList)), instance, nullptr);
         HWND apply = CreateWindowExW(0, L"BUTTON", L"Apply",
             WS_CHILD | WS_VISIBLE | BS_DEFPUSHBUTTON, width - 184, height - 36,
@@ -133,10 +135,23 @@ INT_PTR CALLBACK panel_proc(HWND dialog, UINT message, WPARAM wparam, LPARAM lpa
             WS_CHILD | WS_VISIBLE, width - 94, height - 36,
             80, 25, dialog, reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDCANCEL)),
             instance, nullptr);
-        if (!list || !apply || !cancel) { EndDialog(dialog,-1); return TRUE; }
+        const auto title=L"ASIO frames (active: "+std::to_wstring(panel->active)+L")";
+        HWND label=CreateWindowExW(0,L"STATIC",title.c_str(),WS_CHILD|WS_VISIBLE,
+            12,height-73,width-140,24,dialog,nullptr,instance,nullptr);
+        HWND combo=CreateWindowExW(0,L"COMBOBOX",L"",
+            WS_CHILD|WS_VISIBLE|WS_TABSTOP|CBS_DROPDOWNLIST,width-120,height-78,108,165,
+            dialog,reinterpret_cast<HMENU>(static_cast<INT_PTR>(kSize)),instance,nullptr);
+        if (!combo || !label || !list || !apply || !cancel) { EndDialog(dialog,-1); return TRUE; }
         HFONT font = reinterpret_cast<HFONT>(GetStockObject(DEFAULT_GUI_FONT));
-        for (HWND child : {list, apply, cancel})
+        for (HWND child : {list, apply, cancel, label, combo})
             SendMessageW(child, WM_SETFONT, reinterpret_cast<WPARAM>(font), TRUE);
+        for(long n : {128L,256L,512L,1024L}) {
+            auto text=std::to_wstring(n);
+            auto i=SendMessageW(combo,CB_ADDSTRING,0,reinterpret_cast<LPARAM>(text.c_str()));
+            if(i<0){EndDialog(dialog,-1);return TRUE;}
+            SendMessageW(combo,CB_SETITEMDATA,i,n);
+            if(n==panel->requested)SendMessageW(combo,CB_SETCURSEL,i,0);
+        }
         EnableWindow(apply,FALSE);
         refresh_panel(dialog,*panel);
         if (!SetTimer(dialog,kRefresh,500,nullptr)) EndDialog(dialog,-1);
@@ -163,6 +178,11 @@ INT_PTR CALLBACK panel_proc(HWND dialog, UINT message, WPARAM wparam, LPARAM lpa
             return TRUE;
         }
         if (command==IDOK || (command==kList && HIWORD(wparam)==LBN_DBLCLK)) {
+            const auto idx=SendDlgItemMessageW(dialog,kSize,CB_GETCURSEL,0,0);
+            if(idx==CB_ERR)return TRUE;
+            const auto size=SendDlgItemMessageW(dialog,kSize,CB_GETITEMDATA,idx,0);
+            if(size!=128 && size!=256 && size!=512 && size!=1024)return TRUE;
+            panel->requested=static_cast<long>(size);
             if (!refresh_panel(dialog,*panel)) return TRUE;
             const auto selected=SendDlgItemMessageW(dialog,kList,LB_GETCURSEL,0,0);
             if (selected>=0 && static_cast<std::size_t>(selected)<panel->choices.size() &&
@@ -241,7 +261,7 @@ bool route_still_active(IMMDeviceEnumerator* enumerator, const std::wstring& ope
     return SUCCEEDED(device->GetState(&state)) && state==DEVICE_STATE_ACTIVE;
 }
 
-bool show_output_device_panel(HWND parent, const WasapiSharedRenderer& renderer) {
+bool show_output_device_panel(HWND parent, const WasapiSharedRenderer& renderer, long active, long& choice) {
     // The Cubase UI thread can already be in either COM apartment.
     const HRESULT init = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
     if (FAILED(init) && init != RPC_E_CHANGED_MODE) return false;
@@ -250,7 +270,8 @@ bool show_output_device_panel(HWND parent, const WasapiSharedRenderer& renderer)
     if (FAILED(CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr,
                                 CLSCTX_INPROC_SERVER, IID_PPV_ARGS(enumerator.GetAddressOf()))))
         return false;
-    Panel panel{enumerator.Get(),renderer,configured_output_device_id(),{}};
+    Panel panel{enumerator.Get(),renderer,configured_output_device_id(),{},active,choice};
+    choice=0;
     // No .rc resource or activation context is needed for this dialog.
     struct alignas(DWORD) Template {
         DLGTEMPLATE dialog{WS_CAPTION | WS_POPUP | WS_SYSMENU | DS_MODALFRAME, 0, 0, 0, 0, 265, 175};
@@ -263,6 +284,7 @@ bool show_output_device_panel(HWND parent, const WasapiSharedRenderer& renderer)
         reinterpret_cast<LPARAM>(&panel));
     if (result <= 0 || static_cast<std::size_t>(result) > panel.choices.size())
         return result == 0; // Cancel is still a successfully displayed panel.
+    choice=panel.requested;
     const auto& chosen = panel.choices[static_cast<std::size_t>(result - 1)].id;
     HKEY key = nullptr;
     const auto status = RegCreateKeyExW(HKEY_CURRENT_USER, kSettings, 0, nullptr,

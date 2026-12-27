@@ -6,11 +6,12 @@
 #include <objbase.h>
 #include <iasiodrv.h>
 #include <cstdio>
+#include <cstdlib>
 using GetFactory = HRESULT (STDAPICALLTYPE*)(REFCLSID,REFIID,LPVOID*);
 using CanUnload = HRESULT (STDAPICALLTYPE*)(void);
 constexpr CLSID kCLSID{0x6fa63f59,0xa581,0x4d9a,{0xb8,0xcb,0x73,0xc3,0xbd,0x3a,0x6d,0x46}};
 int wmain(int count,wchar_t** args) {
-    if(count!=2) {std::puts("Usage: modern_asio_preflight path-to-ModernSharedASIO.dll");return 2;}
+    if(count!=2 && count!=3) {std::puts("Usage: modern_asio_preflight path-to-ModernSharedASIO.dll");return 2;}
     HRESULT init=CoInitializeEx(nullptr,COINIT_MULTITHREADED);
     if(FAILED(init)&&init!=RPC_E_CHANGED_MODE){std::printf("COM init: 0x%08lx\n",static_cast<unsigned long>(init));return 1;}
     auto module=LoadLibraryW(args[1]);
@@ -47,10 +48,11 @@ int wmain(int count,wchar_t** args) {
         long low=0,high=0,block=0,step=0;
         if(channel_status!=ASE_OK || input!=0 || output!=2 ||
            asio->getBufferSize(&low,&high,&block,&step)!=ASE_OK ||
-           low!=block || high!=block || step!=0 ||
-           block!=512 ||
-           asio->getDriverVersion()!=0x0301 || can_unload()!=S_FALSE) {
-            std::puts("COM channel, lifetime, version or fixed block contract failed.");
+           low!=128 || high!=1024 || step!=-1 ||
+           (block!=128 && block!=256 && block!=512 && block!=1024) ||
+           (count==3 && block!=_wtol(args[2])) ||
+           asio->getDriverVersion()!=0x0400 || can_unload()!=S_FALSE) {
+            std::puts("COM channel, lifetime, version or negotiated block contract failed.");
             hr=E_FAIL;
         }
         if(output_ready_status!=ASE_NotPresent) {

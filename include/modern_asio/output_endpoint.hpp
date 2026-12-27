@@ -17,7 +17,7 @@ HRESULT resolve_output_endpoint(IMMDeviceEnumerator* enumerator, IMMDevice** end
                                 std::uint32_t required_sample_rate = 0, bool default_only = false);
 // A modal, native Windows selection dialog. Only called on the host control thread.
 class WasapiSharedRenderer;
-bool show_output_device_panel(HWND parent, const WasapiSharedRenderer& renderer);
+bool show_output_device_panel(HWND parent, const WasapiSharedRenderer& renderer, long active, long& choice);
 bool route_still_active(IMMDeviceEnumerator* enumerator, const std::wstring& opened);
 } // namespace modern_asio
 #endif
