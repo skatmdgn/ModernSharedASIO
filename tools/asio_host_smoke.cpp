@@ -19,6 +19,7 @@
 #include <cwchar>
 #include <cstring>
 #include <vector>
+#include "line_probe.hpp"
 
 namespace {
 constexpr CLSID kDriverCLSID{
@@ -32,6 +33,7 @@ struct HostState {
     std::size_t cursor{0};
     long block_frames{0};
     bool play_tone{false};
+    LineProbe* probe{};
     bool supports_time_info{false};
     std::atomic<unsigned long> callbacks{0};
     std::atomic<unsigned long> invalid_buffers{0};
@@ -51,6 +53,7 @@ void buffer_switch(long half, ASIOBool) {
         if (host) host->invalid_buffers.fetch_add(1,std::memory_order_relaxed);
         return;
     }
+    if(host->probe && host->cursor==0)host->probe->mark();
     const auto ordinal=host->callbacks.load(std::memory_order_relaxed);
     if(half != static_cast<long>(ordinal&1u))
         host->bad_buffer_indices.fetch_add(1,std::memory_order_relaxed);
@@ -141,15 +144,19 @@ void print_error(const char* stage, long code) {
 
 int wmain(int argc, wchar_t** argv) {
     if (argc < 2 || argc > 4) {
-        std::puts("Usage: modern_asio_host_smoke.exe path-to-ModernSharedASIO.dll [--tone] [--time-info]");
+        std::puts("Usage: modern_asio_host_smoke.exe path-to-ModernSharedASIO.dll [--tone | --clock | --measure-line] [--time-info]");
         return 2;
     }
     HostState host;
+    bool measure=false,clock_test=false;
     for (int i = 2; i < argc; ++i) {
         if (std::wcscmp(argv[i],L"--tone")==0) host.play_tone=true;
+        else if (std::wcscmp(argv[i],L"--clock")==0) clock_test=true;
+        else if (std::wcscmp(argv[i],L"--measure-line")==0) measure=true;
         else if (std::wcscmp(argv[i],L"--time-info")==0) host.supports_time_info=true;
         else {std::puts("Unknown argument");return 2;}
     }
+    if(int(clock_test)+int(measure)+int(host.play_tone)>1)return 2;
     const auto init_hr = CoInitializeEx(nullptr,COINIT_MULTITHREADED);
     if (FAILED(init_hr) && init_hr!=RPC_E_CHANGED_MODE) {
         std::printf("CoInitializeEx FAILED: 0x%08lx\n",
@@ -228,6 +235,19 @@ int wmain(int argc, wchar_t** argv) {
             host.waveform[i]=static_cast<float>(
                 0.01 * std::sin(2.0*kPi*440.0 *
                     static_cast<double>(i)/sample_rate));
+        LineProbe probe;
+        long input_frames=0,reported=0;
+        if(measure){
+            if(!probe.begin(static_cast<unsigned>(sample_rate),preferred)){
+                std::puts("Line test canceled or capture unavailable. Use stereo 44.1/48 kHz at the ASIO rate.");
+                break;
+            }
+            host.waveform.assign(probe.repeat,0.0f);
+            std::copy(probe.pulse.begin(),probe.pulse.end(),host.waveform.begin());
+            host.cursor=preferred;
+            host.play_tone=true;
+            host.probe=&probe;
+        }
         host.outputs[0].isInput=ASIOFalse;
         host.outputs[0].channelNum=0;
         host.outputs[1].isInput=ASIOFalse;
@@ -248,7 +268,7 @@ int wmain(int argc, wchar_t** argv) {
         std::printf("Registry-free ASIO host: rate=%.0f, block=%ld, channels=%ld, requested_mode=%s\n",
                     sample_rate,preferred,outputs,
                     host.supports_time_info ? "bufferSwitchTimeInfo":"bufferSwitch");
-        std::puts(host.play_tone ? "Quiet 440Hz ASIO tone for 5 seconds" :
+        std::puts(clock_test ? "Silent endpoint clock check for 12 seconds" : measure ? "Line return test, 6 seconds" : host.play_tone ? "Quiet 440Hz ASIO tone for 5 seconds" :
                                    "Silence for 5 seconds");
         status=asio->start();
         if (status!=ASE_OK) {
@@ -256,13 +276,21 @@ int wmain(int argc, wchar_t** argv) {
             break;
         }
         started=true;
-        Sleep(5000);
+        asio->getLatencies(&input_frames,&reported);
+        const bool capture_ok=measure?probe.collect():(Sleep(clock_test?12000:5000),true);
         status=asio->stop();
         started=false;
         if (status!=ASE_OK) {
             print_error("IASIO::stop",status);
             break;
         }
+        if(clock_test){
+            long next=0;
+            asio->getLatencies(&input_frames,&next);
+            std::printf("ASIO output report: %ld -> %ld frames (%.2f ms). Check debug log for confidence.\n",
+                        reported,next,1000.0*next/sample_rate);
+        }
+        if(measure && (!capture_ok || !probe.report(reported)))break;
         ASIOSamples samples{};
         ASIOTimeStamp stamp{};
         status=asio->getSamplePosition(&samples,&stamp);
@@ -281,7 +309,7 @@ int wmain(int argc, wchar_t** argv) {
                     host.time_info_callbacks.load(std::memory_order_relaxed),
                     host.supports_time_info?1:0,
                     host.inconsistent_stamp_pairs.load(std::memory_order_relaxed));
-        const auto expected_samples=static_cast<std::uint64_t>(host.callbacks.load())*
+        const auto expected_samples=static_cast<std::uint64_t>(host.callbacks.load()?host.callbacks.load()-1:0)*
             static_cast<std::uint64_t>(preferred);
         const auto actual_samples=(static_cast<std::uint64_t>(samples.hi)<<32)|
             static_cast<std::uint64_t>(samples.lo);

@@ -7,6 +7,7 @@
 #endif
 #include "modern_asio/wasapi_shared_renderer.hpp"
 #include "modern_asio/period_policy.hpp"
+#include "modern_asio/callback_pacing.hpp"
 #include "modern_asio/engine_demand.hpp"
 #include "modern_asio/float32_output_transfer.hpp"
 #include "modern_asio/output_endpoint.hpp"
@@ -318,7 +319,7 @@ void WasapiSharedRenderer::thread_main(std::uint32_t target_ms,
     }
 
     // Startup priming must not synchronously call the Cubase host.
-    bool first_demand=true;
+    StartupFill startup;
     auto render_available = [&](bool allow_host_callback) -> HRESULT {
         UINT32 padding = 0;
         auto result = client->GetCurrentPadding(&padding);
@@ -326,11 +327,8 @@ void WasapiSharedRenderer::thread_main(std::uint32_t target_ms,
         if (padding > info.buffer_frames) return E_UNEXPECTED;
         const UINT32 frames = info.buffer_frames - padding;
         if (!frames) return S_OK;
-        // A partial first period would split the startup block. Permit one
-        // additional silent period only for a paced, short-block producer.
-        const bool defer=allow_host_callback && first_demand && asynchronous_source_ &&
-            source_block_frames_ && source_block_frames_<=256 && queue_.available_frames()<frames;
-        if(allow_host_callback)first_demand=false;
+        const bool defer=allow_host_callback && asynchronous_source_ &&
+            startup.defer(queue_.available_frames(),frames,source_block_frames_,info.sample_rate);
         if (!allow_host_callback || defer) {
             // The producer survives live handoff. Never drain it before Start succeeds.
             BYTE* silent = nullptr;

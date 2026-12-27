@@ -598,7 +598,8 @@ private:
                         const auto now=qpc_ns();
                         const auto delay=pace.delay(now);
                         if(!delay){
-                            pace.started(now,fifo_.available_frames()<(1+reserve_)*static_cast<std::size_t>(frames_));
+                            pace.started(now,modern_asio::rebuild_reserve(
+                                fifo_.available_frames(),queue_target_frames_,frames_));
                             break;
                         }
                         LARGE_INTEGER due{};
