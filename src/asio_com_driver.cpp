@@ -12,6 +12,7 @@
 #include <avrt.h>
 #include <timeapi.h>
 #include "modern_asio/producer_fill_policy.hpp"
+#include "modern_asio/session_policy.hpp"
 #include "modern_asio/asio_callback_timeline.hpp"
 #include "modern_asio/asio_block_stamp.hpp"
 #include "modern_asio/asio_output_silence.hpp"
@@ -43,7 +44,12 @@ constexpr CLSID kCLSID{0x6fa63f59,0xa581,0x4d9a,{0xb8,0xcb,0x73,0xc3,0xbd,0x3a,0
 constexpr wchar_t kCLSIDText[] = L"{6FA63F59-A581-4D9A-B8CB-73C3BD3A6D46}";
 constexpr wchar_t kAsioReg[] = L"SOFTWARE\\ASIO\\Modern Shared Audio";
 constexpr wchar_t kClassReg[] = L"Software\\Classes\\CLSID\\{6FA63F59-A581-4D9A-B8CB-73C3BD3A6D46}";
-constexpr long kFrames=512;
+long read_session_block() noexcept {
+    DWORD value=0, bytes=sizeof(value);
+    if(RegGetValueW(HKEY_CURRENT_USER,L"Software\\ModernSharedASIO",L"BlockFrames",
+                    RRF_RT_REG_DWORD,nullptr,&value,&bytes)!=ERROR_SUCCESS)return 512;
+    return static_cast<long>(modern_asio::session_block(value));
+}
 HMODULE g_module=nullptr;
 std::atomic<long> g_objects{0},g_locks{0};
 
@@ -136,6 +142,8 @@ void keep_max(std::atomic<std::uint64_t>& maximum,std::uint64_t value) noexcept 
 }
 
 class Driver final : public IASIO {
+    // Immutable for this instance, including all host buffer allocations.
+    const long kFrames=read_session_block();
 public:
     Driver():render_(fifo_, &Driver::request_audio, this, kFrames, true),bridge_(fifo_) {g_objects.fetch_add(1);}
     ~Driver(){stop();g_objects.fetch_sub(1);}
@@ -180,7 +188,7 @@ public:
         return initialized_?ASIOTrue:ASIOFalse;
     }
     void getDriverName(char* s) override {put_text(s,"Modern Shared Audio",32);}
-    long getDriverVersion() override {return 0x0200;}
+    long getDriverVersion() override {return 0x0300;}
     void getErrorMessage(char* s) override {put_text(s,error_,124);}
     ASIOError start() override {
         if(!initialized_||!prepared_||playing_)return ASE_InvalidMode;
@@ -202,8 +210,7 @@ public:
         latency_queries_.store(0);
         last_reported_latency_.store(0);
         requested_period_ms_=configured_period_ms();
-        queue_target_frames_=configured_queue_target_blocks()*
-            static_cast<std::size_t>(kFrames);
+        queue_target_frames_=modern_asio::session_target(kFrames,rate_,configured_queue_target_blocks());
         callback_timeline_.reset();
         callback_stamp_.publish({0,asio_system_clock_ns()});
         buffer_index_=0;
@@ -365,7 +372,8 @@ public:
     ASIOError controlPanel() override {
         // A settings change is persisted here; monitor_loop reopens WASAPI.
         // ASIO host callbacks, buffers and sample position stay intact.
-        return modern_asio::show_output_device_panel(nullptr)?ASE_OK:ASE_HWMalfunction;
+        const auto opened=render_.stream_running()?render_.opened_output_id():std::wstring{};
+        return modern_asio::show_output_device_panel(nullptr,opened,kFrames)?ASE_OK:ASE_HWMalfunction;
     }
     ASIOError future(long,void*) override {return ASE_NotPresent;}
     ASIOError outputReady() override {
@@ -394,6 +402,9 @@ private:
             std::wstring failed_id;
             ULONGLONG retry_at=0;
             while(WaitForSingleObject(monitor_stop_event_,300)==WAIT_TIMEOUT) {
+                // A healthy, unchanged route needs no additional audio clients.
+                if(render_.stream_running() && modern_asio::route_still_active(
+                       enumerator.Get(),render_.opened_output_id()))continue;
                 ComPtr<IMMDevice> effective;
                 std::wstring id;
                 const auto resolved=modern_asio::resolve_output_endpoint(
@@ -459,7 +470,7 @@ private:
             const auto planned=modern_asio::producer_blocks_to_fill(
                 fifo_.available_frames(),fifo_.capacity_frames(),
                 static_cast<std::size_t>(kFrames),
-                queue_target_frames_,4);
+                queue_target_frames_,8);
             for(std::size_t i=0;i<planned;++i){
                 if(WaitForSingleObject(producer_stop_event_,0)==WAIT_OBJECT_0)
                     break;
