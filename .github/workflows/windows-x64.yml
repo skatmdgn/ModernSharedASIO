@@ -22,6 +22,12 @@ jobs:
       - name: Build Release and run CTest with the local installer
         shell: powershell
         run: ./scripts/setup.ps1 -CheckOnly
+      - name: Exercise native buffer selectors and block times at 44.1 and 48 kHz
+        shell: powershell
+        timeout-minutes: 1
+        run: |
+          & .\build-v03\Release\msa_test_host.exe --panel
+          if ($LASTEXITCODE -ne 0) { throw 'Panel test failed' }
       - name: Verify all preferred buffer sizes and invalid setting recovery
         shell: powershell
         run: |

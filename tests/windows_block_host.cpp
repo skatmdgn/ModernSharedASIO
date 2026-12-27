@@ -123,7 +123,49 @@ struct TestHost {
     }
 };
 }
-int main(){
+// CI only. Drive the real control panel, then cancel without writing preferences.
+namespace {
+unsigned panel_rate=0;
+bool inspected=false;
+int attempts=0;
+BOOL CALLBACK inspect_panel(HWND dlg,LPARAM) {
+    if(!IsWindowVisible(dlg) || !GetDlgItem(dlg,101) || !GetDlgItem(dlg,113))return TRUE;
+    REQUIRE(IsDlgButtonChecked(dlg,112)==BST_CHECKED);
+    const wchar_t* slow[]={L"2.90 ms",L"5.80 ms",L"11.61 ms",L"23.22 ms"};
+    const wchar_t* fast[]={L"2.67 ms",L"5.33 ms",L"10.67 ms",L"21.33 ms"};
+    for(int i=0;i<4;++i){
+        REQUIRE(FindWindowExW(dlg,nullptr,L"Static",panel_rate==44100?slow[i]:fast[i]));
+        SendDlgItemMessageW(dlg,110+i,BM_CLICK,0,0);
+        for(int j=0;j<4;++j)
+            REQUIRE(IsDlgButtonChecked(dlg,110+j)==(i==j?BST_CHECKED:BST_UNCHECKED));
+    }
+    inspected=true;
+    PostMessageW(dlg,WM_COMMAND,IDCANCEL,0);
+    return FALSE;
+}
+void CALLBACK on_timer(HWND,UINT,UINT_PTR,DWORD) {
+    REQUIRE(++attempts<100);
+    if(!inspected)EnumThreadWindows(GetCurrentThreadId(),inspect_panel,0);
+}
+void test_panel() {
+    modern_asio::SpscStereoRing ring(4096);
+    modern_asio::WasapiSharedRenderer renderer(ring);
+    for(unsigned rate:{44100u,48000u}){
+        panel_rate=rate;
+        inspected=false;
+        attempts=0;
+        long choice=512;
+        const auto timer=SetTimer(nullptr,0,100,on_timer);
+        REQUIRE(timer);
+        REQUIRE(modern_asio::show_output_device_panel(nullptr,renderer,512,choice,rate));
+        KillTimer(nullptr,timer);
+        REQUIRE(inspected && choice==0);
+    }
+}
+}
+int main(int argc,char** argv){
+    if(argc==2 && std::string(argv[1])=="--panel"){test_panel();return 0;}
+
     for(auto rate:{44100u,48000u}){
         TestHost::run(rate);
         for(auto n:{128L,256L})for(bool late:{false,true})

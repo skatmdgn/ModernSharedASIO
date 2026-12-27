@@ -36,29 +36,29 @@ if (!$Restore -and !$Register) {
         }
     }
     try {
-    $sdk=$null
-    $pin='496a0765b8bb9c26f764f22f9a9712a937177db2'
-    foreach ($candidate in @($env:ASIO_SDK_DIR,(Join-Path $root 'asio-sdk'),'C:\sdk\asio',(Join-Path $build "asio-$pin"))) {
-        if ($candidate -and (Test-Path -LiteralPath (Join-Path $candidate 'common\iasiodrv.h'))) {
-            $sdk=$candidate
-            break
+        $sdk=$null
+        $pin='496a0765b8bb9c26f764f22f9a9712a937177db2'
+        foreach ($candidate in @($env:ASIO_SDK_DIR,(Join-Path $root 'asio-sdk'),'C:\sdk\asio',(Join-Path $build "asio-$pin"))) {
+            if ($candidate -and (Test-Path -LiteralPath (Join-Path $candidate 'common\iasiodrv.h'))) {
+                $sdk=$candidate
+                break
+            }
         }
-    }
-    if (!$sdk) {
-        Write-Host 'Downloading ASIO SDK headers for this local build...'
-        New-Item -ItemType Directory -Force -Path $build | Out-Null
-        $archive=Join-Path $build 'sdk.zip'
-        [Net.ServicePointManager]::SecurityProtocol=[Net.SecurityProtocolType]::Tls12
-        Invoke-WebRequest -UseBasicParsing -Uri "https://github.com/audiosdk/asio/archive/$pin.zip" -OutFile $archive
-        Expand-Archive -LiteralPath $archive -DestinationPath $build -Force
-        $sdk=Join-Path $build "asio-$pin"
-    }
-    & cmake.exe -S $root -B $build -A x64 -DMSA_BUILD_ASIO_DLL=ON -DBUILD_TESTING=ON "-DASIO_SDK_DIR=$sdk"
-    Confirm-Step 'Configure'
-    & cmake.exe --build $build --config Release --parallel 4
-    Confirm-Step 'Build'
-    & ctest.exe --test-dir $build -C Release --output-on-failure --no-tests=error
-    Confirm-Step 'Tests'
+        if (!$sdk) {
+            Write-Host 'Downloading ASIO SDK headers for this local build...'
+            New-Item -ItemType Directory -Force -Path $build | Out-Null
+            $archive=Join-Path $build 'sdk.zip'
+            [Net.ServicePointManager]::SecurityProtocol=[Net.SecurityProtocolType]::Tls12
+            Invoke-WebRequest -UseBasicParsing -Uri "https://github.com/audiosdk/asio/archive/$pin.zip" -OutFile $archive
+            Expand-Archive -LiteralPath $archive -DestinationPath $build -Force
+            $sdk=Join-Path $build "asio-$pin"
+        }
+        & cmake.exe -S $root -B $build -A x64 -DMSA_BUILD_ASIO_DLL=ON -DBUILD_TESTING=ON "-DASIO_SDK_DIR=$sdk"
+        Confirm-Step 'Configure'
+        & cmake.exe --build $build --config Release --parallel 4
+        Confirm-Step 'Build'
+        & ctest.exe --test-dir $build -C Release --output-on-failure --no-tests=error
+        Confirm-Step 'Tests'
     } finally {
         Save-Inventory $build $existing
     }
