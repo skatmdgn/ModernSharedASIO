@@ -44,6 +44,15 @@ int wmain(int count,wchar_t** args) {
         // This renderer has no asynchronous outputReady handshake. A false
         // ASE_OK declaration tells Cubase it may finish host DSP asynchronously,
         // while the driver already copied the buffers. Guard the contract.
+        long low=0,high=0,block=0,step=0;
+        if(channel_status!=ASE_OK || input!=0 || output!=2 ||
+           asio->getBufferSize(&low,&high,&block,&step)!=ASE_OK ||
+           low!=block || high!=block || step!=0 ||
+           (block!=128 && block!=256 && block!=512 && block!=1024) ||
+           asio->getDriverVersion()!=0x0300 || can_unload()!=S_FALSE) {
+            std::puts("COM channel, lifetime, version or fixed block contract failed.");
+            hr=E_FAIL;
+        }
         if(output_ready_status!=ASE_NotPresent) {
             std::puts("COM preflight FAILED: unsupported ASIOOutputReady must be ASE_NotPresent");
             hr=E_FAIL;
@@ -51,6 +60,7 @@ int wmain(int count,wchar_t** args) {
         asio->Release();
     } else std::printf("COM factory FAILED: 0x%08lx\n",static_cast<unsigned long>(hr));
     if(factory)factory->Release();
+    if(can_unload()!=S_OK)hr=E_FAIL;
     FreeLibrary(module);
     if(SUCCEEDED(init))CoUninitialize();
     return SUCCEEDED(hr)?0:1;

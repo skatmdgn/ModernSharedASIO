@@ -232,6 +232,9 @@ public:
         // Protect buffer state before the audio engine can start rendering.
         playing_.store(true,std::memory_order_release);
         start_wall_ns_=qpc_ns();
+        handoffs_=0;
+        previous_missing_=0;
+        previous_errors_=0;
         switch_failures_=0;
         last_switch_error_=S_OK;
         auto hr=render_.start(requested_period_ms_, rate_);
@@ -416,9 +419,14 @@ private:
                     if(id==failed_id && GetTickCount64()<retry_at)continue;
                 }
                 render_.stop();
+                // The next start resets render stats. Accumulate only after join.
+                const auto ended=render_.stats();
+                previous_missing_+=ended.underrun_frames;
+                previous_errors_+=ended.errors;
                 if(WaitForSingleObject(monitor_stop_event_,0)!=WAIT_TIMEOUT)break;
                 const auto restarted=render_.start(requested_period_ms_,rate_);
                 if(SUCCEEDED(restarted)){
+                    ++handoffs_;
                     failed_id.clear();
                     continue;
                 }
@@ -428,8 +436,9 @@ private:
                 retry_at=GetTickCount64()+30000;
                 // Keep producing on the default if the selected device cannot start.
                 if(WaitForSingleObject(monitor_stop_event_,0)==WAIT_TIMEOUT &&
-                   !modern_asio::configured_output_device_id().empty())
-                    render_.start(requested_period_ms_,rate_,true);
+                   !modern_asio::configured_output_device_id().empty() &&
+                   SUCCEEDED(render_.start(requested_period_ms_,rate_,true)))
+                    ++handoffs_;
             }
         }
         enumerator.Reset();
@@ -620,7 +629,8 @@ private:
             "render_queue_max_frames=%llu render_queue_below_demand_events=%llu "
             "render_queue_first_low_event=%llu "
             "wasapi_stream_latency_100ns=%llu mix_rate=%u shared_src=%u "
-            "switch_failures=%u last_switch_hr=0x%08lx\n",
+            "switch_failures=%u last_switch_hr=0x%08lx "
+            "handoffs=%u session_underrun_frames=%llu session_stream_errors=%llu\n",
             rate_,kFrames,requested_period_ms_,info.period_frames,info.buffer_frames,
             static_cast<unsigned long long>(callback_count_.load()),
             static_cast<unsigned long long>(max_callback_us_.load()),
@@ -675,7 +685,9 @@ private:
             static_cast<unsigned long long>(stats.render_queue_first_low_event),
             static_cast<unsigned long long>(info.stream_latency_100ns),
             info.mix_rate, unsigned(info.mix_rate && info.mix_rate!=info.sample_rate),
-            switch_failures_,static_cast<unsigned long>(last_switch_error_));
+            switch_failures_,static_cast<unsigned long>(last_switch_error_),handoffs_,
+            static_cast<unsigned long long>(previous_missing_+stats.underrun_frames),
+            static_cast<unsigned long long>(previous_errors_+stats.errors));
         if(bytes>0 && static_cast<std::size_t>(bytes)<sizeof(line)) {
             DWORD written=0;
             WriteFile(file,line,static_cast<DWORD>(bytes),&written,nullptr);
@@ -709,6 +721,8 @@ private:
     HANDLE producer_stop_event_{nullptr};
     HANDLE producer_wake_event_{nullptr};
     std::thread producer_thread_;
+    unsigned handoffs_{0};
+    std::uint64_t previous_missing_{0},previous_errors_{0};
     unsigned switch_failures_{0};
     HRESULT last_switch_error_{S_OK};
     HANDLE monitor_stop_event_{nullptr};

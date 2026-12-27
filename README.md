@@ -16,7 +16,7 @@ Windows x64에서 Cubase와 브라우저 소리를 함께 재생하는 실험용
 - 헤드셋을 분리하면 기본 출력으로 전환을 시도합니다. 다시 연결하면 선호 장치를 다시 사용합니다. Windows 기본 장치를 따르려면 첫 항목을 선택합니다. 전환 시 짧게 끊길 수 있습니다. 헤드셋 분리 시 스피커로 소리가 날 수 있습니다.
 - 초기 ASIO 레이트는 선택한 장치를 따릅니다. 세션 도중 44.1 ↔ 48 kHz 전환에는 Windows 공유 모드 SRC를 씁니다. 모노 통화 프로필과 녹음 입력은 지원하지 않습니다.
 - 128 / 256 / 512 / 1024프레임 변경 후에는 Cubase를 다시 시작하세요. 128, 256은 실험용입니다. 끊김이 있으면 512 또는 1024로 복구하세요.
-- 종료 기록은 %TEMP%\ModernSharedASIO-debug.log에 있습니다. rate, mix_rate, shared_src, switch_failures, last_switch_hr로 장치 전환을 확인합니다. 렌더 통계는 마지막 스트림 기준입니다.
+- 종료 기록은 %TEMP%\ModernSharedASIO-debug.log에 있습니다. rate, mix_rate, shared_src, switch_failures, last_switch_hr로 장치 전환을 확인합니다. handoffs는 재연결 성공 횟수이며 session_underrun_frames와 session_stream_errors는 전환 전후를 합산합니다. 다른 렌더 통계는 마지막 스트림 기준입니다.
 
 ## Engineering
 
