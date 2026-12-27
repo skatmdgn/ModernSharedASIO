@@ -24,6 +24,18 @@ if (!$Restore -and !$Register) {
         }
     }
     if (!(Get-Command cmake.exe -ErrorAction SilentlyContinue)) { throw 'Install Visual Studio Desktop development with C++ including CMake and Windows SDK.' }
+    . "$PSScriptRoot/build_inventory.ps1"
+    $existing=@{}
+    $items=@(Get-BuildItems $build)
+    $managed=Get-Inventory $build
+    foreach ($item in $items) {
+        $name=$item.FullName.Substring($build.Length+1)
+        if (!$managed.ContainsKey($name) -or (!$item.PSIsContainer -and
+            $managed[$name] -ne (Get-FileHash -LiteralPath $item.FullName).Hash)) {
+            $existing[$item.FullName]=$true
+        }
+    }
+    try {
     $sdk=$null
     $pin='496a0765b8bb9c26f764f22f9a9712a937177db2'
     foreach ($candidate in @($env:ASIO_SDK_DIR,(Join-Path $root 'asio-sdk'),'C:\sdk\asio',(Join-Path $build "asio-$pin"))) {
@@ -47,6 +59,9 @@ if (!$Restore -and !$Register) {
     Confirm-Step 'Build'
     & ctest.exe --test-dir $build -C Release --output-on-failure --no-tests=error
     Confirm-Step 'Tests'
+    } finally {
+        Save-Inventory $build $existing
+    }
     if ($CheckOnly) { return }
 }
 $identity=[Security.Principal.WindowsIdentity]::GetCurrent()

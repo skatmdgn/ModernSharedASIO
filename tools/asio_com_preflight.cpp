@@ -51,7 +51,7 @@ int wmain(int count,wchar_t** args) {
            low!=128 || high!=1024 || step!=-1 ||
            (block!=128 && block!=256 && block!=512 && block!=1024) ||
            (count==3 && block!=_wtol(args[2])) ||
-           asio->getDriverVersion()!=0x0501 || can_unload()!=S_FALSE) {
+           asio->getDriverVersion()!=0x0502 || can_unload()!=S_FALSE) {
             std::puts("COM channel, lifetime, version or negotiated block contract failed.");
             hr=E_FAIL;
         }

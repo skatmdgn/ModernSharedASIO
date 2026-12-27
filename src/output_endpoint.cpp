@@ -32,13 +32,12 @@ struct Panel {
     std::wstring pending;
     std::vector<Choice> choices;
     long active, requested;
-    const std::atomic<long>& reported;
-    const std::atomic<std::uint64_t>& host;
-    const std::atomic<std::uint64_t>& fifo;
+    unsigned rate;
     bool refreshing{false};
 };
 constexpr int kList = 101;
-constexpr int kSize = 103;
+constexpr int kSize = 110;
+constexpr long blocks[]={128,256,512,1024};
 constexpr UINT_PTR kRefresh = 102;
 
 bool active_with_rate(IMMDevice* device, std::uint32_t rate) {
@@ -62,24 +61,6 @@ bool refresh_panel(HWND dialog, Panel& panel) {
     if (panel.refreshing) return false;
     panel.refreshing=true;
     struct Reset { bool& flag; ~Reset(){flag=false;} } reset{panel.refreshing};
-    const auto now=GetTickCount64();
-    auto status=[now](std::uint64_t stamp){
-        return stamp && (now<=stamp || now-stamp<1100)?L"signal":L"-";
-    };
-    wchar_t line[140]{};
-    swprintf_s(line,L"Host: %ls     FIFO: %ls     Render: %ls",
-        status(panel.host.load()),status(panel.fifo.load()),status(panel.renderer.signal_tick()));
-    SetDlgItemTextW(dialog,104,line);
-    const auto rate=panel.renderer.device_info().sample_rate;
-    const auto delay=panel.renderer.delay_reading();
-    const auto stats=panel.renderer.stats();
-    if(rate && delay.reliable(rate))
-        swprintf_s(line,L"Clock %.2f ms   ASIO %.2f ms   Underruns %llu",
-            1000.0*delay.median/rate,1000.0*panel.reported.load()/rate,
-            static_cast<unsigned long long>(stats.underrun_events));
-    else swprintf_s(line,L"Clock pending   ASIO %ld frames   Underruns %llu",
-            panel.reported.load(),static_cast<unsigned long long>(stats.underrun_events));
-    SetDlgItemTextW(dialog,105,line);
     ComPtr<IMMDeviceCollection> devices;
     if (FAILED(panel.enumerator->EnumAudioEndpoints(eRender,DEVICE_STATE_ACTIVE,
                                                     devices.GetAddressOf()))) return false;
@@ -87,7 +68,7 @@ bool refresh_panel(HWND dialog, Panel& panel) {
     if (FAILED(devices->GetCount(&count))) return false;
     const auto opened=panel.renderer.stream_running() ?
         panel.renderer.opened_output_id() : std::wstring{};
-    std::vector<Choice> next{{{},L"Follow Windows default output (automatic)"}};
+    std::vector<Choice> next{{{},L"Windows 기본 출력 자동 선택"}};
     for (UINT i=0;i<count;++i) {
         ComPtr<IMMDevice> device;
         if (FAILED(devices->Item(i,device.GetAddressOf()))) continue;
@@ -105,7 +86,7 @@ bool refresh_panel(HWND dialog, Panel& panel) {
                 value.vt==VT_LPWSTR && value.pwszVal) name=value.pwszVal;
             PropVariantClear(&value);
         }
-        if (id==opened) name=L"[Playing] "+name;
+        if (id==opened) name=L"[사용 중] "+name;
         next.push_back({id,name});
     }
     if (next==panel.choices) return true;
@@ -138,45 +119,61 @@ INT_PTR CALLBACK panel_proc(HWND dialog, UINT message, WPARAM wparam, LPARAM lpa
     if (message == WM_INITDIALOG) {
         auto* panel = reinterpret_cast<Panel*>(lparam);
         SetWindowLongPtrW(dialog, DWLP_USER, reinterpret_cast<LONG_PTR>(panel));
-        SetWindowTextW(dialog, L"Modern Shared Audio - Output device");
-        RECT rect{};
-        GetClientRect(dialog, &rect);
-        const int width = rect.right - rect.left;
-        const int height = rect.bottom - rect.top;
-        HINSTANCE instance = reinterpret_cast<HINSTANCE>(GetWindowLongPtrW(dialog, GWLP_HINSTANCE));
-        HWND list = CreateWindowExW(WS_EX_CLIENTEDGE, L"LISTBOX", L"",
-            WS_CHILD | WS_VISIBLE | WS_VSCROLL | WS_TABSTOP | LBS_NOTIFY | LBS_NOINTEGRALHEIGHT,
-            12, 12, width - 24, height - 151, dialog,
-            reinterpret_cast<HMENU>(static_cast<INT_PTR>(kList)), instance, nullptr);
-        HWND apply = CreateWindowExW(0, L"BUTTON", L"Apply",
-            WS_CHILD | WS_VISIBLE | BS_DEFPUSHBUTTON, width - 184, height - 36,
-            80, 25, dialog, reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDOK)),
-            instance, nullptr);
-        HWND cancel = CreateWindowExW(0, L"BUTTON", L"Cancel",
-            WS_CHILD | WS_VISIBLE, width - 94, height - 36,
-            80, 25, dialog, reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDCANCEL)),
-            instance, nullptr);
-        HWND latency=CreateWindowExW(0,L"STATIC",L"",WS_CHILD|WS_VISIBLE,
-            12,height-132,width-24,23,dialog,reinterpret_cast<HMENU>(static_cast<INT_PTR>(105)),instance,nullptr);
-        HWND meter=CreateWindowExW(0,L"STATIC",L"",WS_CHILD|WS_VISIBLE,
-            12,height-105,width-24,23,dialog,reinterpret_cast<HMENU>(static_cast<INT_PTR>(104)),instance,nullptr);
-        const auto title=L"ASIO frames (active: "+std::to_wstring(panel->active)+L")";
-        HWND label=CreateWindowExW(0,L"STATIC",title.c_str(),WS_CHILD|WS_VISIBLE,
-            12,height-73,width-140,24,dialog,nullptr,instance,nullptr);
-        HWND combo=CreateWindowExW(0,L"COMBOBOX",L"",
-            WS_CHILD|WS_VISIBLE|WS_TABSTOP|CBS_DROPDOWNLIST,width-120,height-78,108,165,
-            dialog,reinterpret_cast<HMENU>(static_cast<INT_PTR>(kSize)),instance,nullptr);
-        if (!latency || !meter || !combo || !label || !list || !apply || !cancel) { EndDialog(dialog,-1); return TRUE; }
-        HFONT font = reinterpret_cast<HFONT>(GetStockObject(DEFAULT_GUI_FONT));
-        for (HWND child : {list, apply, cancel, label, combo, meter, latency})
-            SendMessageW(child, WM_SETFONT, reinterpret_cast<WPARAM>(font), TRUE);
-        for(long n : {128L,256L,512L,1024L}) {
-            auto text=std::to_wstring(n);
-            auto i=SendMessageW(combo,CB_ADDSTRING,0,reinterpret_cast<LPARAM>(text.c_str()));
-            if(i<0){EndDialog(dialog,-1);return TRUE;}
-            SendMessageW(combo,CB_SETITEMDATA,i,n);
-            if(n==panel->requested)SendMessageW(combo,CB_SETCURSEL,i,0);
+        SetWindowTextW(dialog,L"Modern Shared Audio");
+        const auto instance=reinterpret_cast<HINSTANCE>(GetWindowLongPtrW(dialog,GWLP_HINSTANCE));
+        const auto font=reinterpret_cast<WPARAM>(GetStockObject(DEFAULT_GUI_FONT));
+        bool valid=true;
+        // All coordinates use dialog units, including the button and table rows.
+        auto add=[&](const wchar_t* cls,const wchar_t* text,DWORD style,
+                     int x,int y,int w,int h,int id=0,DWORD ex=0){
+            RECT r{x,y,x+w,y+h};
+            MapDialogRect(dialog,&r);
+            auto child=CreateWindowExW(ex,cls,text,WS_CHILD|WS_VISIBLE|style,
+                r.left,r.top,r.right-r.left,r.bottom-r.top,dialog,
+                reinterpret_cast<HMENU>(static_cast<INT_PTR>(id)),instance,nullptr);
+            if(!child)valid=false;
+            else SendMessageW(child,WM_SETFONT,font,TRUE);
+            return child;
+        };
+        auto label=[&](const wchar_t* text,int x,int y,int w){
+            add(L"STATIC",text,SS_LEFTNOWORDWRAP|SS_NOPREFIX,x,y,w,12);
+        };
+        label(L"출력 장치",10,8,320);
+        add(L"LISTBOX",L"",WS_VSCROLL|WS_TABSTOP|LBS_NOTIFY|LBS_NOINTEGRALHEIGHT,
+            10,21,322,59,kList,WS_EX_CLIENTEDGE);
+        wchar_t line[120]{};
+        const auto rate=panel->rate ? panel->rate : 48000u;
+        swprintf_s(line,L"ASIO 버퍼    현재 %ld 프레임    /    %u Hz%ls",
+                   panel->active,rate,panel->rate ? L"" : L" 예시");
+        label(line,10,88,322);
+        label(L"프레임",10,104,48);
+        label(L"블록 시간",63,104,49);
+        label(L"CPU 여유",117,104,48);
+        label(L"안정성 경향",170,104,58);
+        label(L"추천 작업",235,104,96);
+        constexpr const wchar_t* cpu[]={L"적음",L"보통",L"넉넉함",L"가장 큼"};
+        constexpr const wchar_t* stability[]={L"부하에 민감",L"중간",L"안정적",L"가장 안정적"};
+        constexpr const wchar_t* use[]={L"저지연 MIDI 연주",L"가상악기 · 작곡",L"일반 작업 · 기본값",L"대형 믹스 · 마스터링"};
+        for(int i=0;i<4;++i){
+            const int y=119+15*i;
+            const bool chosen=blocks[i]==panel->requested;
+            add(L"BUTTON",std::to_wstring(blocks[i]).c_str(),
+                BS_AUTORADIOBUTTON|(i==0?WS_GROUP:0)|(chosen?WS_TABSTOP:0),
+                10,y-2,48,13,kSize+i);
+            if(chosen)CheckDlgButton(dialog,kSize+i,BST_CHECKED);
+            swprintf_s(line,L"%.2f ms",1000.0*blocks[i]/rate);
+            label(line,63,y,49);
+            label(cpu[i],117,y,48);
+            label(stability[i],170,y,58);
+            label(use[i],235,y,96);
         }
+        add(L"STATIC",L"",SS_ETCHEDHORZ,10,179,322,1);
+        label(L"작을수록 연주 반응이 빠르고, 클수록 CPU 처리 여유가 늘어납니다.",10,185,322);
+        label(L"블록 시간은 한 블록의 처리 기한이며 전체 출력 지연과 다릅니다.",10,198,322);
+        label(L"무거운 프로젝트는 Cubase에서 ASIO-Guard를 High로 설정해 보세요.",10,211,322);
+        auto apply=add(L"BUTTON",L"적용",WS_GROUP|WS_TABSTOP|BS_DEFPUSHBUTTON,219,230,54,17,IDOK);
+        add(L"BUTTON",L"취소",WS_TABSTOP|BS_PUSHBUTTON,278,230,54,17,IDCANCEL);
+        if(!valid){EndDialog(dialog,-1);return TRUE;}
         EnableWindow(apply,FALSE);
         refresh_panel(dialog,*panel);
         if (!SetTimer(dialog,kRefresh,500,nullptr)) EndDialog(dialog,-1);
@@ -203,11 +200,8 @@ INT_PTR CALLBACK panel_proc(HWND dialog, UINT message, WPARAM wparam, LPARAM lpa
             return TRUE;
         }
         if (command==IDOK || (command==kList && HIWORD(wparam)==LBN_DBLCLK)) {
-            const auto idx=SendDlgItemMessageW(dialog,kSize,CB_GETCURSEL,0,0);
-            if(idx==CB_ERR)return TRUE;
-            const auto size=SendDlgItemMessageW(dialog,kSize,CB_GETITEMDATA,idx,0);
-            if(size!=128 && size!=256 && size!=512 && size!=1024)return TRUE;
-            panel->requested=static_cast<long>(size);
+            for(int i=0;i<4;++i)
+                if(IsDlgButtonChecked(dialog,kSize+i)==BST_CHECKED)panel->requested=blocks[i];
             if (!refresh_panel(dialog,*panel)) return TRUE;
             const auto selected=SendDlgItemMessageW(dialog,kList,LB_GETCURSEL,0,0);
             if (selected>=0 && static_cast<std::size_t>(selected)<panel->choices.size() &&
@@ -286,9 +280,7 @@ bool route_still_active(IMMDeviceEnumerator* enumerator, const std::wstring& ope
     return SUCCEEDED(device->GetState(&state)) && state==DEVICE_STATE_ACTIVE;
 }
 
-bool show_output_device_panel(HWND parent, const WasapiSharedRenderer& renderer, long active, long& choice, const std::atomic<long>& reported,
-                              const std::atomic<std::uint64_t>& host_tick,
-                              const std::atomic<std::uint64_t>& fifo_tick) {
+bool show_output_device_panel(HWND parent, const WasapiSharedRenderer& renderer, long active, long& choice, unsigned rate) {
     // The Cubase UI thread can already be in either COM apartment.
     const HRESULT init = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
     if (FAILED(init) && init != RPC_E_CHANGED_MODE) return false;
@@ -297,11 +289,11 @@ bool show_output_device_panel(HWND parent, const WasapiSharedRenderer& renderer,
     if (FAILED(CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr,
                                 CLSCTX_INPROC_SERVER, IID_PPV_ARGS(enumerator.GetAddressOf()))))
         return false;
-    Panel panel{enumerator.Get(),renderer,configured_output_device_id(),{},active,choice,reported,host_tick,fifo_tick};
+    Panel panel{enumerator.Get(),renderer,configured_output_device_id(),{},active,choice,rate};
     choice=0;
     // No .rc resource or activation context is needed for this dialog.
     struct alignas(DWORD) Template {
-        DLGTEMPLATE dialog{WS_CAPTION | WS_POPUP | WS_SYSMENU | DS_MODALFRAME, 0, 0, 0, 0, 320, 222};
+        DLGTEMPLATE dialog{WS_CAPTION | WS_POPUP | WS_SYSMENU | DS_MODALFRAME | DS_CENTER, 0, 0, 0, 0, 342, 256};
         WORD menu{0};
         WORD window_class{0};
         WORD title{0};

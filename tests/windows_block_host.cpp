@@ -66,7 +66,7 @@ struct TestHost {
             }
         }
         d.stop_producer();
-        REQUIRE(d.queued_signal_tick_.load()!=0);
+        REQUIRE(d.callback_count_.load()>0);
         REQUIRE(d.paced_ && d.short_intervals_==0);
         REQUIRE(d.callback_errors_.load()==0);
         REQUIRE(d.disposeBuffers()==ASE_OK);
@@ -107,6 +107,13 @@ struct TestHost {
                 }
                 REQUIRE(d.callback_timeline_.current()==(j+1)*n);
             }
+            // A second start without dispose/create must not replay the last half.
+            d.reset_audio_stopped();
+            count=0;
+            d.buffer_index_=0;
+            REQUIRE(d.produce_one_block());
+            REQUIRE(d.fifo_.pop(out,n)==static_cast<std::size_t>(n));
+            for(long i=0;i<2*n;++i)REQUIRE(out[i]==0.f);
             REQUIRE(d.disposeBuffers()==ASE_OK);
         }
         cb.asioMessage=nullptr;

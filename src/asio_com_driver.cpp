@@ -211,14 +211,12 @@ public:
         return initialized_?ASIOTrue:ASIOFalse;
     }
     void getDriverName(char* s) override {put_text(s,"Modern Shared Audio",32);}
-    long getDriverVersion() override {return 0x0501;}
+    long getDriverVersion() override {return 0x0502;}
     void getErrorMessage(char* s) override {put_text(s,error_,124);}
     ASIOError start() override {
         if(!initialized_||!prepared_||playing_)return ASE_InvalidMode;
-        fifo_.clear_stopped();
+        reset_audio_stopped();
         callback_count_.store(0);
-        host_signal_tick_=0;
-        queued_signal_tick_=0;
         clock_anchor_=0;
         paced_=false;
         short_intervals_=0;
@@ -417,7 +415,7 @@ public:
     }
     ASIOError controlPanel() override {
         long choice=requested_;
-        if(!modern_asio::show_output_device_panel(nullptr,render_,frames_,choice,reported_frames_,host_signal_tick_,queued_signal_tick_))
+        if(!modern_asio::show_output_device_panel(nullptr,render_,frames_,choice,rate_))
             return ASE_HWMalfunction;
         if(!choice || (choice==requested_ && choice==frames_))return ASE_OK;
         if(!save_frames(static_cast<DWORD>(choice)))return ASE_HWMalfunction;
@@ -437,6 +435,13 @@ public:
         return ASE_NotPresent;
     }
 private:
+    void reset_audio_stopped() noexcept {
+        fifo_.clear_stopped();
+        // stop/start can reuse both halves. Callback zero submits the other half.
+        for(auto& pair:planar_)for(auto& plane:pair)
+            std::fill(plane.begin(),plane.end(),0.0f);
+        latency_notice_.store(false);
+    }
     struct SavedTiming {
         DWORD reserve{},delay{};
     };
@@ -737,7 +742,6 @@ private:
                 none,block_ordinal,std::memory_order_relaxed);
             last_nonzero_block_.store(block_ordinal,std::memory_order_relaxed);
         }
-        if(left_has_audio || right_has_audio)host_signal_tick_.store(GetTickCount64(),std::memory_order_relaxed);
         if(left_has_audio)nonzero_left_blocks_.fetch_add(1,std::memory_order_relaxed);
         if(right_has_audio)nonzero_right_blocks_.fetch_add(1,std::memory_order_relaxed);
         if(invalid_samples)invalid_float_blocks_.fetch_add(1,std::memory_order_relaxed);
@@ -759,13 +763,6 @@ private:
             return false;
         }
         callback_timeline_.complete_callback(static_cast<std::uint32_t>(frames_));
-        for(long f=0;f<frames_;++f){
-            if((active_[0] && std::fabs(planar_[0][output_index][f])>1e-6f) ||
-               (active_[1] && std::fabs(planar_[1][output_index][f])>1e-6f)){
-                queued_signal_tick_.store(GetTickCount64(),std::memory_order_relaxed);
-                break;
-            }
-        }
         // Leave the current pair latched. Publishing the next projected time
         // here can move time backwards when a callback arrives early.
         buffer_index_^=1;
@@ -778,9 +775,14 @@ private:
         const DWORD n=GetTempPathW(MAX_PATH,path);
         if(!n || n>=MAX_PATH-40 ||
            wcscat_s(path,L"ModernSharedASIO-debug.log")!=0) return;
-        const HANDLE file=CreateFileW(path,FILE_APPEND_DATA,FILE_SHARE_READ|FILE_SHARE_WRITE,
+        const HANDLE file=CreateFileW(path,FILE_APPEND_DATA|FILE_READ_ATTRIBUTES,FILE_SHARE_READ|FILE_SHARE_WRITE,
                                       nullptr,OPEN_ALWAYS,FILE_ATTRIBUTE_NORMAL,nullptr);
         if(file==INVALID_HANDLE_VALUE) return;
+        LARGE_INTEGER length{};
+        if(!GetFileSizeEx(file,&length) || length.QuadPart>=2*1024*1024){
+            CloseHandle(file);
+            return;
+        }
         const auto info=render_.device_info();
         const auto stats=render_.stats();
         const auto timing=callback_timings_.snapshot_stopped();
@@ -812,7 +814,7 @@ private:
             "wasapi_stream_latency_100ns=%llu mix_rate=%u shared_src=%u "
             "switch_failures=%u last_switch_hr=0x%08lx "
             "handoffs=%u session_underrun_frames=%llu session_stream_errors=%llu "
-            "paced=%u short_intervals=%llu host_signal_ms=%llu fifo_signal_ms=%llu render_signal_ms=%llu "
+            "paced=%u short_intervals=%llu "
             "clock_delay_frames=%u clock_spread_frames=%u clock_samples=%u "
             "reported_frames=%ld learned=%u reserve=%u next_reserve=%u\n",
             rate_,frames_,requested_period_ms_,info.period_frames,info.buffer_frames,
@@ -873,9 +875,6 @@ private:
             static_cast<unsigned long long>(previous_missing_+stats.underrun_frames),
             static_cast<unsigned long long>(previous_errors_+stats.errors),
             static_cast<unsigned>(paced_),static_cast<unsigned long long>(short_intervals_),
-            static_cast<unsigned long long>(host_signal_tick_.load()),
-            static_cast<unsigned long long>(queued_signal_tick_.load()),
-            static_cast<unsigned long long>(render_.signal_tick()),
             reading.median,reading.spread,reading.samples,reported_frames_.load(),
             static_cast<unsigned>(learned_),reserve_,next_reserve_);
         if(bytes>0 && static_cast<std::size_t>(bytes)<sizeof(line)) {
@@ -884,7 +883,6 @@ private:
         }
         CloseHandle(file);
     }
-    std::atomic<std::uint64_t> host_signal_tick_{0},queued_signal_tick_{0};
     std::uint64_t clock_anchor_{0},asio_anchor_{0},previous_tick_{0},short_intervals_{0};
     bool paced_{false};
     std::atomic<ULONG> ref_{1};

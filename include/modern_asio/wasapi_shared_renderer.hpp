@@ -85,7 +85,6 @@ public:
     void stop() noexcept;
     // Only the render worker calls the source; never call stop() from this thread.
     bool on_render_thread() const noexcept;
-    std::uint64_t signal_tick() const noexcept { return signal_tick_.load(std::memory_order_relaxed); }
     bool stream_running() const noexcept { return stream_running_.load(std::memory_order_acquire); }
     std::wstring opened_output_id() const;
     OutputInfo device_info() const noexcept;
@@ -109,7 +108,6 @@ private:
     HRESULT init_result_{E_UNEXPECTED};
     OutputInfo info_{};
     std::wstring opened_output_id_{};
-    std::atomic<std::uint64_t> signal_tick_{0};
     std::atomic<bool> stream_running_{false};
     std::atomic<std::uint64_t> render_events_{0};
     std::atomic<std::uint64_t> underrun_frames_{0};

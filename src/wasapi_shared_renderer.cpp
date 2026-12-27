@@ -138,7 +138,6 @@ HRESULT WasapiSharedRenderer::start(std::uint32_t target_period_ms,
         opened_output_id_.clear();
     }
     stream_running_.store(false, std::memory_order_release);
-    signal_tick_.store(0);
     render_events_.store(0);
     underrun_frames_.store(0);
     errors_.store(0);
@@ -413,19 +412,10 @@ void WasapiSharedRenderer::thread_main(std::uint32_t target_ms,
             if(FAILED(result))return result;
             convert(scratch.data(),dest,frames,fmt);
         }
-        // Sample PCM before ReleaseBuffer. Do not dereference dest afterwards.
-        bool signal=false;
-        if(asynchronous_source_){
-            const float* pcm=native_direct?reinterpret_cast<const float*>(dest):scratch.data();
-            for(std::size_t i=0;i<static_cast<std::size_t>(frames)*2;++i){
-                if(std::fabs(pcm[i])>1e-6f){signal=true;break;}
-            }
-        }
         const auto release_hr=render->ReleaseBuffer(frames,0);
         if(SUCCEEDED(release_hr)) {
             if(!missing_this_event)timing_.record(observed_delay);
             else timing_.reset_stream();
-            if(signal)signal_tick_.store(GetTickCount64(),std::memory_order_relaxed);
             submitted_frames_.fetch_add(frames,std::memory_order_relaxed);
             if(native_direct)
                 native_direct_frames_.fetch_add(frames,std::memory_order_relaxed);

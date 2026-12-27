@@ -69,3 +69,29 @@ jobs:
           if ((Get-Item $key).GetValue('') -ne $old) { throw 'Rollback failed' }
           & regsvr32.exe /s /u $old | Out-Null
           if ((Test-Path $key) -or (Test-Path $asio)) { throw 'Cleanup failed' }
+      - name: Verify clean uninstall, ownership checks, user files and repeat removal
+        shell: powershell
+        run: |
+          $ErrorActionPreference='Stop'
+          ./scripts/setup.ps1 -Register
+          $base=Join-Path $env:ProgramFiles 'ModernSharedASIO'
+          $cls='HKLM:\SOFTWARE\Classes\CLSID\{6FA63F59-A581-4D9A-B8CB-73C3BD3A6D46}'
+          $asio='HKLM:\SOFTWARE\ASIO\Modern Shared Audio'
+          $settings='HKCU:\Software\ModernSharedASIO'
+          $log=Join-Path ([IO.Path]::GetTempPath()) 'ModernSharedASIO-debug.log'
+          Set-Content $log 'test'
+          Set-Content 'build-v03\keep.txt' 'personal'
+          $guid=(Get-Item $asio).GetValue('CLSID')
+          Set-ItemProperty $asio CLSID 'unrelated'
+          $blocked=$false
+          try { ./scripts/uninstall.ps1 } catch { $blocked=$_.Exception.Message -like 'Unexpected ASIO*' }
+          if (!$blocked -or !(Test-Path $cls) -or !(Test-Path $log)) { throw 'Ownership check failed' }
+          Set-ItemProperty $asio CLSID $guid
+          ./scripts/uninstall.ps1
+          ./scripts/uninstall.ps1
+          foreach ($path in $base,$cls,$asio,$log,$settings) {
+            if (Test-Path -LiteralPath $path) { throw "Leftover: $path" }
+          }
+          $left=@(Get-ChildItem build-v03 -Recurse -Force)
+          if ($left.Count -ne 1 -or $left[0].Name -ne 'keep.txt') { throw "Unexpected build files: $left" }
+          if (!(Test-Path 'asio-sdk\common\iasiodrv.h')) { throw 'External SDK removed' }
