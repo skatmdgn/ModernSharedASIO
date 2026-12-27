@@ -19,7 +19,55 @@ void host_fill(long half,ASIOBool){
         for(long i=0;i<block;++i)plane[i]=(c?-1.f:1.f)*float(count*1024+i)/131072.f;
     }
 }
+// Mimic a host whose previous half becomes available only at the next
+// callback. This is intentionally different from the immediate writer above.
+void delayed_fill(long half,ASIOBool) {
+    REQUIRE(half==(count&1));
+    if(count){
+        for(int c=0;c<2;++c){
+            auto* data=static_cast<float*>(channels[c].buffers[1-half]);
+            for(long i=0;i<block;++i)data[i]=(c?-1.f:1.f)*float(count*1024+i)/131072.f;
+        }
+    }
+    ++count;
+}
 struct TestHost {
+    static void threaded(unsigned rate,long size,bool deferred){
+        Driver d;
+        d.initialized_=true;d.rate_=rate;
+        block=size;count=0;
+        ASIOCallbacks cb{};
+        cb.bufferSwitch=deferred?delayed_fill:host_fill;
+        channels[1].channelNum=1;
+        REQUIRE(d.createBuffers(channels,2,size,&cb)==ASE_OK);
+        d.queue_target_frames_=modern_asio::session_target(size,rate,2);
+        d.producer_stop_event_=CreateEventW(nullptr,TRUE,FALSE,nullptr);
+        d.producer_wake_event_=CreateEventW(nullptr,FALSE,FALSE,nullptr);
+        REQUIRE(d.producer_stop_event_ && d.producer_wake_event_);
+        d.producer_thread_=std::thread([&]{d.producer_loop();});
+        unsigned read=0;
+        const unsigned period=rate/100;
+        const auto deadline=GetTickCount64()+5000;
+        for(unsigned event=0;event<12;++event){
+            REQUIRE(Driver::request_audio(&d));
+            while(d.fifo_.available_frames()<period){
+                REQUIRE(GetTickCount64()<deadline);
+                Sleep(1);
+            }
+            float data[960]{};
+            REQUIRE(d.fifo_.pop(data,period)==period);
+            for(unsigned i=0;i<period;++i,++read){
+                const auto which=read/size;
+                const auto value=which?float(which*1024+read%size)/131072.f:0.f;
+                REQUIRE(data[2*i]==value && data[2*i+1]==-value);
+            }
+        }
+        d.stop_producer();
+        REQUIRE(d.queued_signal_tick_.load()!=0);
+        REQUIRE(d.paced_ && d.short_intervals_==0);
+        REQUIRE(d.callback_errors_.load()==0);
+        REQUIRE(d.disposeBuffers()==ASE_OK);
+    }
     static void run(unsigned rate){
         Driver d;
         d.initialized_=true; d.rate_=rate;
@@ -43,6 +91,9 @@ struct TestHost {
             float out[2048]{};
             for(long j=0;j<64;++j){
                 REQUIRE(d.produce_one_block());
+                modern_asio::AsioBlockStamp observed{};
+                REQUIRE(d.callback_stamp_.read(observed));
+                REQUIRE(observed.frame==j*n);
                 REQUIRE(d.fifo_.pop(out,n)==static_cast<std::size_t>(n));
                 for(long i=0;i<n;++i){
                     const float expected=j?float(j*1024+i)/131072.f:0.f;
@@ -59,4 +110,10 @@ struct TestHost {
     }
 };
 }
-int main(){TestHost::run(44100);TestHost::run(48000);}
+int main(){
+    for(auto rate:{44100u,48000u}){
+        TestHost::run(rate);
+        for(auto n:{128L,256L})for(bool late:{false,true})
+            TestHost::threaded(rate,n,late);
+    }
+}

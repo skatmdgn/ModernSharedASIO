@@ -13,6 +13,7 @@
 #include <timeapi.h>
 #include "modern_asio/producer_fill_policy.hpp"
 #include "modern_asio/session_policy.hpp"
+#include "modern_asio/callback_pacing.hpp"
 #include "modern_asio/asio_callback_timeline.hpp"
 #include "modern_asio/asio_block_stamp.hpp"
 #include "modern_asio/asio_output_silence.hpp"
@@ -203,12 +204,18 @@ public:
         return initialized_?ASIOTrue:ASIOFalse;
     }
     void getDriverName(char* s) override {put_text(s,"Modern Shared Audio",32);}
-    long getDriverVersion() override {return 0x0400;}
+    long getDriverVersion() override {return 0x0401;}
     void getErrorMessage(char* s) override {put_text(s,error_,124);}
     ASIOError start() override {
         if(!initialized_||!prepared_||playing_)return ASE_InvalidMode;
         fifo_.clear_stopped();
         callback_count_.store(0);
+        host_signal_tick_=0;
+        queued_signal_tick_=0;
+        clock_anchor_=0;
+        paced_=false;
+        short_intervals_=0;
+        previous_tick_=0;
         callback_timings_.reset_stopped();
         callback_errors_.store(0);
         over_budget_callbacks_.store(0);
@@ -375,6 +382,7 @@ public:
         active_[0]=selected[0];active_[1]=selected[1];
         // Commit the host-provided size only after both halves are allocated.
         frames_=frames;
+        render_.set_block_stopped(static_cast<unsigned>(frames));
         callback_copy_=*cb;
         callbacks_=&callback_copy_;
         // Diagnostic switch for real Cubase TimeInfo-vs-legacy A/B tests.
@@ -392,7 +400,7 @@ public:
     }
     ASIOError controlPanel() override {
         long choice=requested_;
-        if(!modern_asio::show_output_device_panel(nullptr,render_,frames_,choice))
+        if(!modern_asio::show_output_device_panel(nullptr,render_,frames_,choice,host_signal_tick_,queued_signal_tick_))
             return ASE_HWMalfunction;
         if(!choice || (choice==requested_ && choice==frames_))return ASE_OK;
         if(!save_frames(static_cast<DWORD>(choice)))return ASE_HWMalfunction;
@@ -502,6 +510,14 @@ private:
         HANDLE mmcss=AvSetMmThreadCharacteristicsW(L"Pro Audio",&task_index);
         if(!mmcss)mmcss=AvSetMmThreadCharacteristicsW(L"Audio",&task_index);
         if(mmcss)AvSetMmThreadPriority(mmcss,AVRT_PRIORITY_NORMAL);
+        // Wait only on the producer. The render worker never waits for Cubase.
+        // Older Windows releases without high resolution timers retain v0.4 pacing.
+        HANDLE timer=nullptr;
+        if(frames_<=256)
+            timer=CreateWaitableTimerExW(nullptr,nullptr,0x00000002,
+                                         TIMER_MODIFY_STATE|SYNCHRONIZE);
+        paced_=timer!=nullptr;
+        modern_asio::CallbackPacing pace(static_cast<unsigned>(frames_),rate_);
         HANDLE events[2]{producer_stop_event_,producer_wake_event_};
         for(;;){
             DWORD state=WaitForMultipleObjects(2,events,FALSE,INFINITE);
@@ -517,9 +533,33 @@ private:
             for(std::size_t i=0;i<planned;++i){
                 if(WaitForSingleObject(producer_stop_event_,0)==WAIT_OBJECT_0)
                     break;
+                if(timer){
+                    for(;;){
+                        const auto now=qpc_ns();
+                        const auto delay=pace.delay(now);
+                        if(!delay){
+                            pace.started(now,fifo_.available_frames()<static_cast<std::size_t>(frames_));
+                            break;
+                        }
+                        LARGE_INTEGER due{};
+                        due.QuadPart=-static_cast<LONGLONG>((delay+99)/100);
+                        if(SetWaitableTimer(timer,&due,0,nullptr,nullptr,FALSE)){
+                            HANDLE waits[2]{producer_stop_event_,timer};
+                            const auto ready=WaitForMultipleObjects(2,waits,FALSE,INFINITE);
+                            if(ready==WAIT_OBJECT_0)goto done;
+                            if(ready==WAIT_OBJECT_0+1)continue;
+                        }
+                        CloseHandle(timer);
+                        timer=nullptr;
+                        paced_=false;
+                        break;
+                    }
+                }
                 if(!produce_one_block())break;
             }
         }
+    done:
+        if(timer)CloseHandle(timer);
         if(mmcss)AvRevertMmThreadCharacteristics(mmcss);
     }
     bool produce_one_block() noexcept {
@@ -527,7 +567,15 @@ private:
         if(!prepared_||!callbacks_)return false;
         const long index=buffer_index_;
         const auto block_frame=callback_timeline_.current();
-        const auto block_stamp_ns=asio_system_clock_ns();
+        const auto tick=qpc_ns();
+        if(!clock_anchor_){
+            clock_anchor_=tick;
+            asio_anchor_=asio_system_clock_ns();
+        }
+        if(previous_tick_ && rate_ && tick-previous_tick_<500000000ULL*frames_/rate_)
+            ++short_intervals_;
+        previous_tick_=tick;
+        const auto block_stamp_ns=asio_anchor_+(tick-clock_anchor_);
         callback_stamp_.publish({block_frame,block_stamp_ns});
         // Before every ASIO callback scrub the reused output half so an
         // empty/deferred Cubase processing pass cannot replay older PCM.
@@ -596,6 +644,7 @@ private:
                 none,block_ordinal,std::memory_order_relaxed);
             last_nonzero_block_.store(block_ordinal,std::memory_order_relaxed);
         }
+        if(left_has_audio || right_has_audio)host_signal_tick_.store(GetTickCount64(),std::memory_order_relaxed);
         if(left_has_audio)nonzero_left_blocks_.fetch_add(1,std::memory_order_relaxed);
         if(right_has_audio)nonzero_right_blocks_.fetch_add(1,std::memory_order_relaxed);
         if(invalid_samples)invalid_float_blocks_.fetch_add(1,std::memory_order_relaxed);
@@ -617,11 +666,15 @@ private:
             return false;
         }
         callback_timeline_.complete_callback(static_cast<std::uint32_t>(frames_));
-        // Between callbacks return the next block boundary with its projected
-        // timestamp, instead of a timestamp which drifts while frame stays fixed.
-        const auto next_stamp=block_stamp_ns +
-            static_cast<std::uint64_t>(frames_)*1000000000ULL/(rate_?rate_:1);
-        callback_stamp_.publish({callback_timeline_.current(),next_stamp});
+        for(long f=0;f<frames_;++f){
+            if((active_[0] && std::fabs(planar_[0][output_index][f])>1e-6f) ||
+               (active_[1] && std::fabs(planar_[1][output_index][f])>1e-6f)){
+                queued_signal_tick_.store(GetTickCount64(),std::memory_order_relaxed);
+                break;
+            }
+        }
+        // Leave the current pair latched. Publishing the next projected time
+        // here can move time backwards when a callback arrives early.
         buffer_index_^=1;
         return true;
     }
@@ -664,7 +717,8 @@ private:
             "render_queue_first_low_event=%llu "
             "wasapi_stream_latency_100ns=%llu mix_rate=%u shared_src=%u "
             "switch_failures=%u last_switch_hr=0x%08lx "
-            "handoffs=%u session_underrun_frames=%llu session_stream_errors=%llu\n",
+            "handoffs=%u session_underrun_frames=%llu session_stream_errors=%llu "
+            "paced=%u short_intervals=%llu host_signal_ms=%llu fifo_signal_ms=%llu render_signal_ms=%llu\n",
             rate_,frames_,requested_period_ms_,info.period_frames,info.buffer_frames,
             static_cast<unsigned long long>(callback_count_.load()),
             static_cast<unsigned long long>(max_callback_us_.load()),
@@ -721,13 +775,20 @@ private:
             info.mix_rate, unsigned(info.mix_rate && info.mix_rate!=info.sample_rate),
             switch_failures_,static_cast<unsigned long>(last_switch_error_),handoffs_,
             static_cast<unsigned long long>(previous_missing_+stats.underrun_frames),
-            static_cast<unsigned long long>(previous_errors_+stats.errors));
+            static_cast<unsigned long long>(previous_errors_+stats.errors),
+            static_cast<unsigned>(paced_),static_cast<unsigned long long>(short_intervals_),
+            static_cast<unsigned long long>(host_signal_tick_.load()),
+            static_cast<unsigned long long>(queued_signal_tick_.load()),
+            static_cast<unsigned long long>(render_.signal_tick()));
         if(bytes>0 && static_cast<std::size_t>(bytes)<sizeof(line)) {
             DWORD written=0;
             WriteFile(file,line,static_cast<DWORD>(bytes),&written,nullptr);
         }
         CloseHandle(file);
     }
+    std::atomic<std::uint64_t> host_signal_tick_{0},queued_signal_tick_{0};
+    std::uint64_t clock_anchor_{0},asio_anchor_{0},previous_tick_{0},short_intervals_{0};
+    bool paced_{false};
     std::atomic<ULONG> ref_{1};
     std::uint32_t requested_period_ms_{5};
     std::size_t queue_target_frames_{2*static_cast<std::size_t>(frames_)};

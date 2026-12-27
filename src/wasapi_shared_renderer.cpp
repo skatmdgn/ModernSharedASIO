@@ -137,6 +137,7 @@ HRESULT WasapiSharedRenderer::start(std::uint32_t target_period_ms,
         opened_output_id_.clear();
     }
     stream_running_.store(false, std::memory_order_release);
+    signal_tick_.store(0);
     render_events_.store(0);
     underrun_frames_.store(0);
     errors_.store(0);
@@ -316,6 +317,7 @@ void WasapiSharedRenderer::thread_main(std::uint32_t target_ms,
     }
 
     // Startup priming must not synchronously call the Cubase host.
+    bool first_demand=true;
     auto render_available = [&](bool allow_host_callback) -> HRESULT {
         UINT32 padding = 0;
         auto result = client->GetCurrentPadding(&padding);
@@ -323,7 +325,12 @@ void WasapiSharedRenderer::thread_main(std::uint32_t target_ms,
         if (padding > info.buffer_frames) return E_UNEXPECTED;
         const UINT32 frames = info.buffer_frames - padding;
         if (!frames) return S_OK;
-        if (!allow_host_callback) {
+        // A partial first period would split the startup block. Permit one
+        // additional silent period only for a paced, short-block producer.
+        const bool defer=allow_host_callback && first_demand && asynchronous_source_ &&
+            source_block_frames_ && source_block_frames_<=256 && queue_.available_frames()<frames;
+        if(allow_host_callback)first_demand=false;
+        if (!allow_host_callback || defer) {
             // The producer survives live handoff. Never drain it before Start succeeds.
             BYTE* silent = nullptr;
             result = render->GetBuffer(frames, &silent);
@@ -396,8 +403,17 @@ void WasapiSharedRenderer::thread_main(std::uint32_t target_ms,
             if(FAILED(result))return result;
             convert(scratch.data(),dest,frames,fmt);
         }
+        // Sample PCM before ReleaseBuffer. Do not dereference dest afterwards.
+        bool signal=false;
+        if(asynchronous_source_){
+            const float* pcm=native_direct?reinterpret_cast<const float*>(dest):scratch.data();
+            for(std::size_t i=0;i<static_cast<std::size_t>(frames)*2;++i){
+                if(std::fabs(pcm[i])>1e-6f){signal=true;break;}
+            }
+        }
         const auto release_hr=render->ReleaseBuffer(frames,0);
         if(SUCCEEDED(release_hr)) {
+            if(signal)signal_tick_.store(GetTickCount64(),std::memory_order_relaxed);
             submitted_frames_.fetch_add(frames,std::memory_order_relaxed);
             if(native_direct)
                 native_direct_frames_.fetch_add(frames,std::memory_order_relaxed);
