@@ -1,163 +1,27 @@
-# ModernSharedASIO
+# ModernSharedASIO 0.3
 
-**Status: Windows x64 Debug DLL compiled and 9/9 tests passed; user confirmed audible standalone WASAPI output alongside YouTube (48kHz IAudioClient3, 500 render events, zero stream errors). ASIO legacy bufferSwitch playback was also user-verified concurrently with YouTube. ASIO TimeInfo mode passed; Cubase 8 recognizes the driver and plays WAVs but VSTi performance/latency currently FAILS. Do not use for production.**
+Windows x64에서 Cubase와 브라우저 소리를 함께 재생하는 실험용 ASIO 출력 드라이버입니다. 기존 Steinberg 드라이버와 별도로 **Modern Shared Audio**로 등록합니다.
 
-Independent Windows x64 shared-mode driver experiment targeting **Cubase 8.0.40 + YouTube simultaneously**. The original driver and reverse engineering reference are at [ASIOGLLD](https://github.com/skatmdgn/ASIOGLLD); the proprietary DLL is not copied, modified or overwritten.
+## 설치와 업데이트
 
-## Implemented in source
+1. GitHub의 Code → Download ZIP을 눌러 압축을 풀고 Cubase 등 오디오 호스트를 종료합니다.
+2. **Install.cmd**를 실행합니다. Visual Studio 2022의 C++ 데스크톱 개발 도구, Windows SDK, CMake가 필요합니다. SDK는 ASIO_SDK_DIR, 로컬 asio-sdk, C:\sdk\asio에서 찾고 없으면 [고정된 SDK 버전](https://github.com/audiosdk/asio/tree/496a0765b8bb9c26f764f22f9a9712a937177db2)을 내려받습니다.
+3. Release 빌드와 자동 검사가 끝난 뒤 관리자 권한 요청을 승인합니다. Cubase에서 **Modern Shared Audio**를 선택합니다.
 
-- SPSC lock-free stereo Float32 ring, period policy and deterministic core/bridge tests.
-- ASIO Float32 planar output channel mapping into a bounded interleaved FIFO; overflow counted.
-- WASAPI shared-only IAudioClient3 engine with fresh IAudioClient shared fallback, MMCSS and Windows audio event scheduling.
-- Experimental 24-method IASIO 2.3 COM adapter, IClassFactory, own CLSID, explicit registration/unregistration exports, ASIO callback producer, 512-frame double-buffer output.
-- 5-second shared-mode smoke executable and **registry-free COM factory preflight** executable.
-- ASIO callback block generation driven by WASAPI render events, no independent callback sleep timer.
-- Optional IAudioClock output diagnostics (device ticks, frequency, QPC timestamp in 100-ns units).
-- Portable demand tests, startup callback isolation test, and 44.1/48k event-consumption simulations.
-- Initial WASAPI priming bypasses Cubase callbacks; active-state protection covers startup, and producer failures are separately reported.
-- Batch 5: move Cubase ASIO DSP callbacks to a separate MMCSS producer thread; WASAPI render worker only consumes the prefilled ring and posts a Win32 event to wake the producer.
-- Producer fills at most 2×512 frames ahead, with at most four block requests per wake. This changes the scheduling/latency trade-off and is not yet validated on hardware.
-- Fix missing CMake registration of the prior Batch 4 startup-isolation test; add 60,000-case randomized bounded-prefill policy unit test and 44.1/48k SPSC pacing simulation (idealized immediate wakeup).
-- Batch 6: coherent, paired IAudioClock device position / frequency / QPC (100ns) snapshots, exact overflow-checked conversion to stream frames / ASIO nanoseconds and submitted-versus-played diagnostic.
-- Store last renderer shutdown HRESULT for actual Windows runtime troubleshooting (e.g. audio event timeout and device invalidation).
-- Clock conversion validated on local Linux using 100,000 randomized exact 128-bit arithmetic references plus 400,000 concurrent clock publications. These are **portable tests only**.
-- Corrected COM lifetime ordering and 24 valid bit / 32-bit PCM container conversion.
+이전 버전으로 돌아가려면 호스트를 닫고 **Restore.cmd**를 실행합니다. 직전 DLL의 등록 경로를 복구하므로 이전 버전 폴더를 보관하세요. 첫 설치였다면 등록을 해제합니다. 설치한 DLL 파일은 Program Files 아래 ModernSharedASIO에 남습니다. 원본 ASIOGLLD와 다른 ASIO 장치는 변경하지 않습니다.
 
-## Build
+## 재생 테스트
 
-Portable tests:
+- 기본 512프레임에서 시작합니다. 설정창의 장치를 바꾸고 Apply를 누릅니다. 창을 다시 열면 [Playing]이 현재 열린 출력을 표시합니다. 선택한 항목은 선호 장치입니다.
+- 헤드셋을 분리하면 기본 출력으로 전환을 시도합니다. 다시 연결하면 선호 장치를 다시 사용합니다. Windows 기본 장치를 따르려면 첫 항목을 선택합니다. 전환 시 짧게 끊길 수 있습니다. 헤드셋 분리 시 스피커로 소리가 날 수 있습니다.
+- 초기 ASIO 레이트는 선택한 장치를 따릅니다. 세션 도중 44.1 ↔ 48 kHz 전환에는 Windows 공유 모드 SRC를 씁니다. 모노 통화 프로필과 녹음 입력은 지원하지 않습니다.
+- 128 / 256 / 512 / 1024프레임 변경 후에는 Cubase를 다시 시작하세요. 128, 256은 실험용입니다. 끊김이 있으면 512 또는 1024로 복구하세요.
+- 종료 기록은 %TEMP%\ModernSharedASIO-debug.log에 있습니다. rate, mix_rate, shared_src, switch_failures, last_switch_hr로 장치 전환을 확인합니다. 렌더 통계는 마지막 스트림 기준입니다.
 
-```sh
-cmake -S . -B build -DCMAKE_BUILD_TYPE=Debug
-cmake --build build
-ctest --test-dir build --output-on-failure
-```
+## Engineering
 
-Windows x64 (Visual Studio 2022 + Windows SDK + external official [ASIO SDK](https://github.com/audiosdk/asio)):
+The ASIO producer writes planar Float32 audio into an interleaved SPSC FIFO. An event-driven WASAPI render thread consumes it under MMCSS. Same-rate playback prefers IAudioClient3. Shared SRC uses IAudioClient with AUTOCONVERTPCM and SRC_DEFAULT_QUALITY. No host callback runs on the render worker. Endpoint monitoring runs on a separate control thread.
 
-```powershell
-cmake -S . -B build-win -A x64 -DMSA_BUILD_ASIO_DLL=ON -DASIO_SDK_DIR=C:/sdk/asio
-cmake --build build-win --config Debug
-ctest --test-dir build-win -C Debug --output-on-failure
-.\build-win\Debug\modern_asio_preflight.exe .\build-win\Debug\ModernSharedASIO.dll
-```
+The default queue target remains 1024 frames at a 512-frame block. Smaller blocks have a floor to accommodate one nominal 10 ms render interval plus one producer block. This is a scheduling target. Physical latency and Cubase timing compensation still require loopback measurements. The preflight creates the COM object without opening a physical device. Hardware, VSTi load and hotplug require a real Windows host.
 
-Windows x64 manual build and registry-free COM preflight helper: `scripts/build_windows_x64.ps1`. It does not install or register a driver.
-
-No source or compiled binaries from the ASIO SDK are bundled. Refer to [SDK licensing and compatibility](docs/SDK_COMPATIBILITY.md).
-
-## Important limitations
-
-**Do not register the DLL or use it in Cubase yet**: Windows Debug compilation and registry-free COM factory preflight passed (9/9 tests), but actual Windows playback and Cubase host behavior have not yet been verified. ASIO callbacks are now paced by WASAPI render-buffer demand. This is **not validated hardware clock synchronization**: device-clock sample-position mapping, measured latency, Cubase host callback timing and real underruns are still unresolved. Device loss, resampling, actual latency reporting, recording and installer also remain incomplete. Shared mode is the only implemented WASAPI mode; microphone/loopback capture not implemented.
-
-See [roadmap](docs/ROADMAP.md), [Batch 6 status](docs/BATCH6_STATUS.md), [Batch 2 status](docs/BATCH2_STATUS.md), [architecture](docs/ARCHITECTURE.md), and [original evidence](docs/ORIGINAL_EVIDENCE.md).
-
-## Windows manual validation progress (2026-10-18)
-
-The user's VS2022/MSVC x64 Debug build produced `build-win/Debug/ModernSharedASIO.dll`. All nine CTests passed, including registry-free COM object creation. Four `LNK4104` export warnings are nonfatal. The next step is to run the **standalone shared WASAPI smoke executable**, **without installing or registering the DLL**:
-
-```powershell
-cd C:\ModernSharedASIO
-.\build-win\Debug\modern_asio_smoke.exe --tone
-```
-
-Test again while YouTube is already playing, then share the printed stream counters. See [verified Windows build log](docs/WINDOWS_BUILD_LOG.md). Do not claim Cubase support or audio improvements from the successful build alone.
-
-### New manual registry-free ASIO output smoke
-
-The ordinary WASAPI smoke produced a quiet audible tone while the user's YouTube audio played, with 960 missing input frames during the five-second test but zero WASAPI stream errors. This does NOT prove ASIO host output; the next test is an isolated mock ASIO host that loads the new DLL directly, without registration:
-
-```powershell
-git pull --ff-only
-.\scripts\build_windows_x64.ps1 -AsioSdkDir C:\sdk\asio -Configuration Debug
-.\build-win\Debug\modern_asio_host_smoke.exe .\build-win\Debug\ModernSharedASIO.dll --tone
-# Optional alternative ASIO 2.x callback path:
-.\build-win\Debug\modern_asio_host_smoke.exe .\build-win\Debug\ModernSharedASIO.dll --tone --time-info
-```
-
-This executable is not part of automatic CTest; it is deliberately a manual test requiring an actual audio endpoint. Do not use regsvr32 or alter the original Steinberg driver. The source is new and has not yet been compiled by MSVC.
-
-### First registry-free IASIO playback confirmed on Windows
-
-User has now run `modern_asio_host_smoke.exe ... --tone` and confirms simultaneous audio with YouTube. Actual stdout:
-
-```text
-Registry-free ASIO host: rate=48000, block=512, channels=2, mode=bufferSwitch
-Quiet 440Hz ASIO tone for 5 seconds
-ASIO callbacks=472 invalid_buffers=0 sample_position_low=242176
-Registry-free ASIO host smoke: PASS
-```
-
-472 callback blocks × 512 frames + 512 prefilled frames = 242176, matching the reported sample position. This confirms **registry-free ASIO host playback via legacy bufferSwitch and WASAPI shared renderer** on the user's Windows machine. It does **not** establish Cubase compatibility, driver registration correctness, ASIO time-info callback operation, or real latency performance. Next manual check:
-
-```powershell
-.\build-win\Debug\modern_asio_host_smoke.exe .\build-win\Debug\ModernSharedASIO.dll --tone --time-info
-```
-
-No rebuild is needed for the second host smoke mode when the new host executable already exists. Do not register/install before this additional callback-path check and supervised registration procedure.
-
-### ASIO TimeInfo Windows smoke passed; next Cubase opt-in
-
-User confirmed second real Windows ASIO 2.x TimeInfo mode output with YouTube concurrently: 471 callbacks, 0 invalid buffers, 241664 sample position. Both callback modes are now validated using the standalone mock ASIO host (not Cubase).
-
-Before Cubase 8.0.40 evaluation, opt-in reversible x64 installation instructions are in `scripts/register_cubase_test.ps1`, `scripts/unregister_cubase_test.ps1`, and `docs/WINDOWS_BUILD_LOG.md`. They target only an independent new COM CLSID / ASIO registration, and will stop rather than overwrite existing entries. The source scripts have not yet been run on Windows. Close Cubase and review the scripts before executing with Administrator privileges. The original `asioglld.dll` is not modified.
-
-## Cubase VSTi regression: diagnostics in progress
-
-Cubase 8.0.40 loads Modern Shared Audio and plays WAV audio, but VST instruments glitch, Serum may be silent and output latency is high. A new diagnostic build requests 5ms WASAPI shared periods where supported and writes callback timings and WASAPI underruns to %TEMP%\ModernSharedASIO-debug.log after IASIO::stop. An optional per-user PeriodMs override allows A/B comparison with the earlier Windows default period. This is **not yet built/tested on Windows**; users should use their old reliable ASIO driver for important work. See docs/CUBASE_DIAGNOSTICS.md.
-
-### ASIO 2.3 timeline bug fix / Cubase host samples diagnosis
-
-The ASIO SDK requires **samplePosition 0 at the first ASIO bufferSwitch after start**. Our earlier driver erroneously reported **512**, conflating driver pre-roll of output buffer B with host callback progression. New AsioCallbackTimeline corrects this distinction, while the registry-free mini-host now asserts positions and double-buffer ordering. MSVC Windows build and Serum retest are PENDING. User logs showed actual WASAPI engine remained 10ms despite requesting 5ms and had zero underruns in the two longer failing VST runs. New stop-time host sample amplitude metrics and a reversible DisableTimeInfo registry A/B setting help isolate further defects without random latency tuning. See [ASIO timeline correction](docs/ASIO_TIMELINE_FIX.md).
-
-### Multi-track Cubase displacement: ASIOOutputReady contract corrected (pending Windows retest)
-
-User reports normal one-track output but greater delays, VST dropout and apparent ~16-bar timeline displacement as track count increases. A concrete ASIO SDK contract bug was found: our IASIO::outputReady() reported ASE_OK despite **not** implementing the asynchronous host-ready handshake. Fixed to ASE_NotPresent, and added COM/ASIO-host checks. This fix has **not yet been Windows built or Cubase verified**, and the 16-bar offset may have other causes. See [multi-track investigation](docs/CUBASE_MULTITRACK_OUTPUTREADY.md). Do not use the experimental driver for production.
-
-### Cubase regression still unresolved after ASIOOutputReady change
-
-User confirmed no improvement; recent logs show zero WASAPI underruns, 10ms actual shared period, with separate all-silent and part-nonzero host PCM sessions. Silence counters are whole-session aggregates (not proof of transport-time silence). The source has a potential unsynchronized `ASIOTimeInfo.systemTime`/physical device clock relationship and a host-reported latency change at renderer start. Next, isolate **ASIO-Guard OFF** then separately **TimeInfo OFF** using an existing HKCU diagnostic switch (no rebuild) before changing the engine again. See docs/CUBASE_CAUSAL_DIAGNOSIS.md. Current driver remains experimental and unusable for reliable multi-track Cubase work.
-
-### Future material audible at empty start of Cubase arrangement — still unresolved
-
-User explicitly describes starting playback at bar 0 with no clips there, but hearing material located roughly 16 bars into the project. This is **musical content at the wrong playhead position**, not conventional 10–50ms latency. The experimental driver now defaults to the legacy ASIO bufferSwitch path because its previous ASIO TimeInfo clock/sample association is uncalibrated; timeInfo can be explicitly reenabled for diagnostics. A distinct 16-bar-silence then bar17-marker FIFO content ordering test and callback-audio-vs-wall-time metrics were added. This is **source-written only**, not tested in Cubase yet and NOT a confirmed fix. Read [future-bar diagnosis](docs/CUBASE_FUTURE_BAR_FIX.md). For real music work, use the established ASIO driver.
-
-## Whole-source audit for future-bar Cubase output (2026-10-18)
-
-The user hears source music located ~16 bars into the arrangement when transport begins at a genuinely empty bar 0. A static audit found a definite time-pair contract defect: getSamplePosition returned a new QPC timestamp with an unchanged block sample position; the official ASIO 2.3 SDK requires a coherent pair and Windows timeGetTime-derived nanoseconds. Added atomically latched ASIO block stamps with mini-host equality checks, and zeroed reused ASIO planar halves before calling Cubase to avoid stale PCM. Both new portable tests passed local Clang ASan/UBSan. The SPSC FIFO holds only 32768 frames (~0.683s at 48kHz), not 16 bars. **No Windows runtime build or Cubase fix verification on this revision: unresolved.** Audit: [docs/FULL_SOURCE_AUDIT_2026_10_18.md](docs/FULL_SOURCE_AUDIT_2026_10_18.md).
-
-### New critical diagnosis: live MIDI vs sequenced MIDI (2026-10-18)
-
-User reports master-keyboard VSTi live notes trigger normally, whereas programmed/drawn MIDI note playback in Cubase 8 can generate later-bar music when the transport starts over an empty section at bar 0. This is a sequencer playback / real-time VST path differential, **not proof of buffering latency or a direct MIDI bug in the ASIO driver**. Monitored/record-enabled tracks and normal playback tracks can take different real-time/ASIO-Guard processing routes. Next test: toggle **only Record Enable on the same VSTi track** and play the same MIDI part without recording; see [docs/CUBASE_LIVE_VS_SEQUENCED_MIDI.md](docs/CUBASE_LIVE_VS_SEQUENCED_MIDI.md). No new source patch or cure claim.
-
-### ASIO double-buffer output handoff correction (2026-10-18, Windows test pending)
-
-Official ASIO SDK `bufferSwitch` and reference FlexASIO require the OUTPUT hardware to consume the **opposite** half of the ASIO half Cubase starts writing. This driver mistakenly queued the just-written same half after callback. Changed to opposite half and removed duplicated startup B enqueue; added distinct-output-half, 100-callback FIFO regression. User's constant ~24-bar future-audio and silent sequenced MIDI are **not yet verified fixed** and may have another cause. Documentation: [ASIO_OUTPUT_HALF_HANDOFF](docs/ASIO_OUTPUT_HALF_HANDOFF.md). Original Steinberg DLL and registration unaffected.
-
-### Cubase 8.0.40 playback recovery — user-confirmed (2026-10-18)
-
-After correcting ASIO's alternating buffer handoff (the host fills the callback half while the device outputs the opposite half), plus eliminating redundant initial B enqueue, the user reported that **all playback is working**. This follows reproducible problems with fixed ~24-bar forward Audio-track source output and silent programmed MIDI/VST, while live master-keyboard notes played. This is a meaningful **on-user-machine functional confirmation**, not proof of general production readiness; comprehensive Windows test logs, multidevice testing, durability and measured latency remain outstanding. See [ASIO output handoff](docs/ASIO_OUTPUT_HALF_HANDOFF.md). Original Steinberg DLL not modified.
-
-### Performance optimization phase 1 — verified baseline preserved (2026-10-18)
-
-Working Cubase 8.0.40 source is protected on GitHub branch `stable/cubase8-verified-20261018`. Enabled an output-preserving **direct planar-to-FIFO** copy (one atomic SPSC publication instead of four temporary-buffer writes) and added a separate, **opt-in** experimental one-block FIFO target (`HKCU\Software\ModernSharedASIO\QueueTargetBlocks=1`; default remains 2). In local Clang -O3 microbenchmarks the direct copy is 1.44x faster on stereo and 1.36x on mono, but this does **not** imply equal Cubase latency or CPU gains. The lower queue target saved 512 frames in an idealized simulation; Windows glitch safety not yet measured. Total expected Windows tests: **16**. See [Optimization Phase 1](docs/OPTIMIZATION_PHASE1.md).
-
-### Optimization phase 2: direct native float32 WASAPI output (Windows verification pending)
-
-For a native Windows shared-mode **stereo Float32** endpoint and asynchronous ASIO source, FIFO PCM now writes directly into `IAudioRenderClient::GetBuffer` output memory, removing an intermediate scratch-buffer copy; all other formats retain the previous conversion path. The experimental driver logs `native_direct_frames` to confirm that optimization activated. Local Clang 17 ASan/UBSan differential 60k cases PASS and a 1056-frame microbenchmark showed 0.3095->0.2173 us/call (~1.425x for the narrow transfer only). **Not** a proven Cubase-wide or latency improvement. Windows total expected CTests: 17, still to be checked; original double-buffer handoff and 512-frame default remain untouched. See [Phase 2](docs/OPTIMIZATION_PHASE2.md).
-
-### Loaded Cubase low-queue test: audible playback PASS, hidden underruns (2026-10-18)
-
-User's phase-2 log confirms 100% native Float32 direct WASAPI rendering and functioning Audio/MIDI, but **QueueTargetBlocks=1** (512 frames) yielded **2,976 underrun frames (~62ms cumulative) and four over-budget host callbacks** in a 48.6s busy session. Don't classify the 1-block low-latency mode as stable. Default 2-block/1024-frame mode remains recommended until separately verified. New output diagnostics break underruns down by render events without changing PCM. See [Loaded Cubase run analysis](docs/CUBASE_PHASE2_UNDERRUN_REVIEW.md).
-
-### Phase 3: high-load telemetry (2026-10-18)
-
-Added Cubase ASIO callback histogram, consecutive over-budget streak and sampled WASAPI FIFO pressure to stop diagnostics, without changing PCM, buffer sizes or ASIO double-buffer handling. New portable tests pass Clang ASan/UBSan and GCC Release, but full Windows tests (19) and Cubase runtime on new DLL remain pending. See docs/OPTIMIZATION_PHASE3_LOAD_TELEMETRY.md.
-
-## Output device selection and live failover (experimental)
-
-The ASIO control panel now exposes **Follow Windows default output** plus all Windows render endpoints, with disconnected endpoints marked. It stores the chosen Windows endpoint ID as a per-user REG_SZ at `HKCU\\Software\\ModernSharedASIO\\OutputDeviceId`. Leave the value empty to follow Windows' console default. The WASAPI renderer now opens that selected endpoint rather than always opening the default speakers. While ASIO playback is running, a 300ms control-thread monitor detects selection/default-device changes and endpoint loss/reconnection, joins the old WASAPI worker, and creates a new shared-mode stream without calling Cubase's DSP on the render worker or restarting ASIO buffers. A disconnected selected endpoint falls back to the Windows default, and reconnecting it selects it again.
-
-**Important:** The current ASIO bridge does not resample. On live switching, it only chooses endpoints whose Windows mix rate matches the ASIO session's rate. If a headset has a different mix sample rate, the renderer stays on a compatible default device until rates match (or the DAW ASIO driver is reloaded). Align both devices' Windows Advanced sound format sample rates before testing. Short gaps during switching are expected; uninterrupted/cross-faded playback is not claimed. No real Cubase/Windows runtime validation has been performed for this change; test with a backup DAW project before relying on it.
-
-Manual checks: start ASIO audio on speakers; open Cubase's driver control panel and select headset; verify actual audible output moves; disconnect headset while playing and verify fallback; reconnect and verify automatic return; select Follow Windows default and change default device in Windows; finally repeat after DAW restart and when initially selected headset is absent.
+For build-only checks, run powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/setup.ps1 -CheckOnly. The CI runner separately exercises installation and rollback. External SDK headers and the original proprietary driver are excluded. See [SDK notes](docs/SDK_COMPATIBILITY.md) and [historical development notes](docs/HISTORY-v02.md).

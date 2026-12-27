@@ -345,10 +345,10 @@ void WasapiSharedRenderer::thread_main(std::uint32_t target_ms,
                 clock_reads_.fetch_add(1, std::memory_order_relaxed);
             }
         }
-        // In the native async path acquire the device buffer before consuming
+        // In both async paths acquire the device buffer before consuming
         // queued PCM. If GetBuffer fails no audio is lost from the FIFO.
         BYTE* dest=nullptr;
-        if(native_direct) {
+        if(asynchronous_source_) {
             result=render->GetBuffer(frames,&dest);
             if(FAILED(result))return result;
         }
@@ -392,7 +392,7 @@ void WasapiSharedRenderer::thread_main(std::uint32_t target_ms,
             underrun_tracker_.record(missing_this_event,
                 render_events_.load(std::memory_order_relaxed));
         if(!native_direct) {
-            result=render->GetBuffer(frames,&dest);
+            if(!asynchronous_source_)result=render->GetBuffer(frames,&dest);
             if(FAILED(result))return result;
             convert(scratch.data(),dest,frames,fmt);
         }

@@ -10,15 +10,35 @@ jobs:
     runs-on: windows-2022
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
         with:
           persist-credentials: false
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
         with:
           repository: audiosdk/asio
           ref: 496a0765b8bb9c26f764f22f9a9712a937177db2
           path: asio-sdk
           persist-credentials: false
-      - run: cmake -S . -B build -A x64 -DMSA_BUILD_ASIO_DLL=ON "-DASIO_SDK_DIR=$PWD/asio-sdk"
-      - run: cmake --build build --config Release --parallel 4
-      - run: ctest --test-dir build -C Release --output-on-failure
+      - name: Build Release and run CTest with the local installer
+        shell: powershell
+        run: ./scripts/setup.ps1 -CheckOnly
+      - name: Check fresh install, repeated install, update and rollback on the temporary runner
+        shell: powershell
+        run: |
+          $key='HKLM:\SOFTWARE\Classes\CLSID\{6FA63F59-A581-4D9A-B8CB-73C3BD3A6D46}\InprocServer32'
+          $asio='HKLM:\SOFTWARE\ASIO\Modern Shared Audio'
+          if ((Test-Path $key) -or (Test-Path $asio)) { throw 'Expected clean runner' }
+          ./scripts/setup.ps1 -Register
+          ./scripts/setup.ps1 -Register
+          if (!(Test-Path $asio)) { throw 'Missing registration' }
+          ./scripts/setup.ps1 -Restore
+          if ((Test-Path $key) -or (Test-Path $asio)) { throw 'Unregister failed' }
+          $old=(Resolve-Path 'build-v03\Release\ModernSharedASIO.dll').Path
+          & regsvr32.exe /s $old | Out-Null
+          if ($LASTEXITCODE -ne 0) { throw 'Could not simulate earlier install' }
+          ./scripts/setup.ps1 -Register
+          if ((Get-Item $key).GetValue('') -eq $old) { throw 'Update failed' }
+          ./scripts/setup.ps1 -Restore
+          if ((Get-Item $key).GetValue('') -ne $old) { throw 'Rollback failed' }
+          & regsvr32.exe /s /u $old | Out-Null
+          if ((Test-Path $key) -or (Test-Path $asio)) { throw 'Cleanup failed' }
