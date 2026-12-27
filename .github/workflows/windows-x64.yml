@@ -33,6 +33,22 @@ jobs:
             & .\build-v03\Release\modern_asio_preflight.exe .\build-v03\Release\ModernSharedASIO.dll $expected
             if ($LASTEXITCODE -ne 0) { throw "Preferred $frames setting failed" }
           }
+      - name: Check signed output correction with an isolated test profile
+        shell: powershell
+        run: |
+          $settings='HKCU:\Software\ModernSharedASIO'
+          $profile='Timing1.test.48000.512.2.5.480'
+          New-ItemProperty -Path $settings -Name LastValidTiming -Value $profile -PropertyType String -Force | Out-Null
+          New-ItemProperty -Path $settings -Name $profile -Value ([byte[]](0,0,0,0,192,3,0,0)) -PropertyType Binary -Force | Out-Null
+          function Read-Host([string]$Prompt) {
+            if ($Prompt -eq 'Offset') {return [string]$testOffset}
+            return 'YES'
+          }
+          foreach ($testOffset in 48,-48,0) {
+            ./scripts/output_trim.ps1
+            $saved=(Get-Item $settings).GetValue("Trim.$profile",0)
+            if ($saved -ne $testOffset) {throw 'Output offset round trip failed'}
+          }
       - name: Check fresh install, repeated install, update and rollback on the temporary runner
         shell: powershell
         run: |

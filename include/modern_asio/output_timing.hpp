@@ -29,6 +29,13 @@ inline unsigned presentation_delay(std::uint64_t callback_ns, ClockObservation p
     return age>offset && age-offset<=rate/2 ? static_cast<unsigned>(age-offset) : 0;
 }
 
+inline unsigned corrected_delay(unsigned clock,int correction,unsigned rate) noexcept {
+    auto result=static_cast<std::int64_t>(clock)+correction;
+    const auto limit=static_cast<std::int64_t>(rate/4);
+    if(correction < -limit || correction>limit || result<=0)return clock;
+    return static_cast<unsigned>(result);
+}
+
 class OutputTiming {
     // 32768 frames at the minimum block size occupy 256 slots. The
     // timeline is published before the SPSC write cursor is released.

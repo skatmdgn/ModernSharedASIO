@@ -456,7 +456,12 @@ private:
         reserve_=next_reserve_=saved.reserve;
         queue_target_frames_=modern_asio::session_target(frames_,rate_,blocks_)+reserve_*frames_;
         learned_=saved.delay>=static_cast<unsigned>(frames_) && saved.delay<=rate_/2;
-        reported_frames_.store(static_cast<long>(learned_?saved.delay:queue_target_frames_+
+        LONG trim=0;
+        DWORD trim_size=sizeof(trim);
+        if(learned_ && RegGetValueW(HKEY_CURRENT_USER,kPrefs,(L"Trim."+profile_value_).c_str(),
+           RRF_RT_REG_DWORD,nullptr,&trim,&trim_size)!=ERROR_SUCCESS)trim=0;
+        const auto calibrated=modern_asio::corrected_delay(saved.delay,trim,rate_);
+        reported_frames_.store(static_cast<long>(learned_?calibrated:queue_target_frames_+
             (default_period_?default_period_:(rate_+99)/100)),std::memory_order_release);
     }
     void finish_profile() {
@@ -476,8 +481,9 @@ private:
         HKEY key=nullptr;
         if(RegCreateKeyExW(HKEY_CURRENT_USER,kPrefs,0,nullptr,0,KEY_SET_VALUE,
                            nullptr,&key,nullptr)!=ERROR_SUCCESS)return;
-        RegSetValueExW(key,profile_value_.c_str(),0,REG_BINARY,
-            reinterpret_cast<const BYTE*>(&saved),sizeof(saved));
+        if(RegSetValueExW(key,profile_value_.c_str(),0,REG_BINARY,
+            reinterpret_cast<const BYTE*>(&saved),sizeof(saved))==ERROR_SUCCESS && !changed)
+            reg_text(key,L"LastValidTiming",profile_value_.c_str());
         RegCloseKey(key);
     }
     bool request_block(long size) {

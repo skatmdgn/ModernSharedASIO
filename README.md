@@ -1,4 +1,4 @@
-# ModernSharedASIO 0.4.1
+# ModernSharedASIO 0.5.0
 
 Windows x64에서 Cubase와 브라우저 소리를 함께 재생하는 실험용 ASIO 출력 드라이버입니다. 기존 Steinberg 드라이버와 별도로 **Modern Shared Audio**로 등록합니다.
 
@@ -10,9 +10,15 @@ Windows x64에서 Cubase와 브라우저 소리를 함께 재생하는 실험용
 
 이전 버전으로 돌아가려면 호스트를 닫고 **Restore.cmd**를 실행합니다. 직전 DLL의 등록 경로를 복구하므로 이전 버전 폴더를 보관하세요. 첫 설치였다면 등록을 해제합니다. 설치한 DLL 파일은 Program Files 아래 ModernSharedASIO에 남습니다. 원본 ASIOGLLD와 다른 ASIO 장치는 변경하지 않습니다.
 
-## ASIO-Guard OFF 확인
+## 권장 설정과 보정
 
-저장한 프로젝트에서 Guard를 끄고 512 → 256 → 128 순으로 같은 구간을 재생하세요. 128과 256은 Windows 고해상도 타이머로 콜백을 분산합니다. 고해상도 타이머를 사용할 수 없으면 기존 이벤트 방식으로 돌아갑니다. Cubase 8에서의 실제 재생은 검증 중입니다.
+Cubase 8에서는 우선 ASIO-Guard High와 512프레임으로 시작하고 MIDI 연주 지연을 줄이고 싶으면 256을 시험하세요. 128은 부하가 낮은 프로젝트에서 권장합니다. Guard를 끌 필요는 없습니다.
+
+일반 재생 중 Windows 장치 클록을 관찰합니다. 드라이버 종료 후 신뢰할 수 있는 결과를 다음 실행에 사용합니다. 기기별 지연을 미리 확인하려면 설치 후 Cubase를 닫고 **Calibrate.cmd**를 실행하세요. 현재 출력과 블록에서 12초간 무음으로 동작합니다. 녹음 장치는 열지 않습니다.
+
+Clock은 Windows가 보고한 시각에 근거한 추정치이고 ASIO는 호스트 조회 시 반환하는 값입니다. Underruns는 현재 출력 스트림에서 오디오가 모자랐던 횟수입니다. 반복적으로 부족하면 다음 실행에서 큐 여유를 늘립니다.
+
+[부하 검증 결과와 선택형 물리 측정 안내](docs/TIMING-v05.md)
 
 설정창 아래에는 최근 약 1초 동안 감지된 신호가 표시됩니다. Host는 콜백 직후의 작성 버퍼, FIFO는 드라이버가 큐에 넣은 반대쪽 버퍼, Render는 Windows에 제출 성공한 버퍼의 변환 전 신호입니다. 지연 작성 시 Host만 꺼져도 정상일 수 있습니다. Render 표시는 스피커에서 소리가 났다는 보증이 아닙니다. 창을 열면 호스트가 재생을 중단하는 환경에서는 종료 로그를 참고하세요.
 
@@ -31,6 +37,6 @@ Windows x64에서 Cubase와 브라우저 소리를 함께 재생하는 실험용
 
 The ASIO producer writes planar Float32 audio into an interleaved SPSC FIFO. An event-driven WASAPI render thread consumes it under MMCSS. Same-rate playback prefers IAudioClient3. Shared SRC uses IAudioClient with AUTOCONVERTPCM and SRC_DEFAULT_QUALITY. No host callback runs on the render worker. Endpoint monitoring runs on a separate control thread.
 
-The default queue target remains 1024 frames at a 512-frame block. Smaller blocks have a floor to accommodate one nominal 10 ms render interval plus one producer block. This is a scheduling target. Physical latency and Cubase timing compensation still require loopback measurements. The preflight creates the COM object without opening a physical device. Hardware, VSTi load and hotplug require a real Windows host.
+The default queue target remains 1024 frames at a 512-frame block. Smaller blocks have a floor to accommodate one nominal 10 ms render interval plus one producer block. This is a scheduling target. The clock estimate excludes unknown downstream hardware delays. The preflight creates the COM object without opening a physical device. Hardware, VSTi load and hotplug require a real Windows host.
 
 For build-only checks, run powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/setup.ps1 -CheckOnly. The CI runner separately exercises installation and rollback. External SDK headers and the original proprietary driver are excluded. See [SDK notes](docs/SDK_COMPATIBILITY.md) and [historical development notes](docs/HISTORY-v02.md).

@@ -13,7 +13,7 @@ Trial simulate(unsigned block,unsigned reserve,unsigned delayed_us,unsigned peri
     const auto ns=1000000000ULL*block/rate;
     CallbackPacing pace(block,rate);
     unsigned queued=0, ordinal=0, left=0;
-    bool pending=false;
+    bool pending=false,waiting=false;
     std::uint64_t now=0,finish=UINT64_MAX;
     Trial stats;
     StartupFill startup;
@@ -23,10 +23,8 @@ Trial simulate(unsigned block,unsigned reserve,unsigned delayed_us,unsigned peri
             left=static_cast<unsigned>(producer_blocks_to_fill(queued,32768,block,target,8));
         }
         if(!left){finish=UINT64_MAX;return;}
-        const auto tick=now+(block<=256?pace.delay(now):0);
-        pace.started(tick,modern?rebuild_reserve(queued,target,block):queued<block);
-        ++ordinal;
-        finish=tick+ns*3/5+(ordinal%97==0?delayed_us*1000ULL:0ULL);
+        waiting=true;
+        finish=now+(block<=256?pace.delay(now):0);
     };
     pending=true;
     schedule();
@@ -34,6 +32,13 @@ Trial simulate(unsigned block,unsigned reserve,unsigned delayed_us,unsigned peri
         const auto wake=event*period_ms*1000000ULL;
         while(finish<=wake){
             now=finish;
+            if(waiting){
+                waiting=false;
+                pace.started(now,modern?rebuild_reserve(queued,target,block):queued<block);
+                ++ordinal;
+                finish=now+ns*3/5+(ordinal%97==0?delayed_us*1000ULL:0ULL);
+                continue;
+            }
             queued+=block;
             if(queued>=target+block)std::abort();
             stats.peak=std::max(stats.peak,queued);
@@ -64,7 +69,10 @@ int main(){
             auto after=simulate(block,extra,12000,ms);
             std::printf("%u %ums: missing %u => %u, reserve %u, peak %u => %u\n",
                 block,ms,before.missing,after.missing,extra,before.peak,after.peak);
-            if(clean.missing || after.missing>before.missing ||
+            auto extra2=next_reserve(extra,60*48000,48000,block,after.events,10);
+            auto last=simulate(block,extra2,12000,ms);
+            std::printf("  second restart: missing %u, reserve %u\n",last.missing,extra2);
+            if(clean.missing || after.missing>before.missing || last.missing>after.missing ||
                (block<=256 && after.missing>=initial.missing))std::abort();
         }
     }

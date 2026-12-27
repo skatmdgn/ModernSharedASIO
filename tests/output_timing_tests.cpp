@@ -4,6 +4,11 @@
 #define CHECK(x) do{if(!(x)){std::fprintf(stderr,"failed line %d\n",__LINE__);std::abort();}}while(false)
 using namespace modern_asio;
 int main(){
+    CHECK(corrected_delay(960,48,48000)==1008);
+    CHECK(corrected_delay(960,-48,48000)==912);
+    CHECK(corrected_delay(960,-960,48000)==960);
+    CHECK(corrected_delay(960,INT32_MIN,48000)==960);
+    CHECK(corrected_delay(960,16000,48000)==960);
     OutputTiming timing;
     for(unsigned rate:{44100u,48000u})for(unsigned b:{128u,256u,512u,1024u}){
         timing.reset_stream();
